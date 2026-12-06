@@ -4,22 +4,14 @@
   "account_id": "f87068a372ebc51412b4a8991a415549",
   "compatibility_date": "2026-12-01",
   // Static-only Worker: no script, just the Quarto site.
-  // Production (laplacekit.org) serves the latest release's docs.
+  // Production (laplacekit.org) serves the latest release's docs, built from docs-release.
+  // Other branches, main included, get preview URLs from Workers Builds.
+  "preview_urls": true,
   "assets": {
     "directory": "./docs/_site",
     "not_found_handling": "single-page-application"
   },
   "routes": [
     { "pattern": "laplacekit.org", "custom_domain": true }
-  ],
-  "env": {
-    // Worker "laplacekit-preview": the docs at main, on workers.dev only.
-    "preview": {
-      "assets": {
-        "directory": "./docs/_site",
-        "not_found_handling": "single-page-application"
-      },
-      "routes": []
-    }
-  }
+  ]
 }
