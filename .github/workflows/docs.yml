@@ -1,5 +1,6 @@
 name: docs
-# laplacekit.org documents the latest release: publishing a release deploys the docs at its tag.
+# laplacekit.org documents the latest release: publishing a release points the docs-release
+# branch at its tag, and Workers Builds deploys that branch.
 # The core and the plugins release on their own, and the site covers them all, so a release of
 # any package deploys it. Release the core before a plugin whose docs use new core API. A manual
 # run redeploys a tag, by default the latest release.
@@ -16,6 +17,8 @@ on:
 concurrency:
   group: docs
   cancel-in-progress: false
+permissions:
+  contents: write
 jobs:
   deploy:
     # Pre-releases keep the site on the latest stable release.
@@ -56,22 +59,9 @@ jobs:
             done
           fi
           echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+      # Workers Builds deploys the laplacekit Worker from the docs-release branch, so pointing
+      # that branch at the release's commit publishes its docs. No Cloudflare token needed here.
       - if: steps.fresh.outputs.fresh == 'true'
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-      - if: steps.fresh.outputs.fresh == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
-      # Pages render from the committed docs/_freeze/: nothing executes here.
-      - if: steps.fresh.outputs.fresh == 'true'
-        run: make docs
-      - if: steps.fresh.outputs.fresh == 'true'
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy docs/_site --project-name=laplacekit --branch=main
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: git push --force origin "$REF^{commit}:refs/heads/docs-release"

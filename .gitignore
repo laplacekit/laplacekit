@@ -160,3 +160,6 @@ docs/ipython/*
 !docs/ipython/profile_default/
 docs/ipython/profile_default/*
 !docs/ipython/profile_default/startup/
+
+# Wrangler
+.wrangler
