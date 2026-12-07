@@ -1,7 +1,8 @@
 """`all_reduce` across processes: two gloo ranks give what one process gives over all data.
 
-Each test spawns two ranks. A rank writes its results to a file; the parent compares them
-with a single-process fit. An exception in a rank fails the test with its traceback.
+One spawn of two ranks runs every check's worker (`ranks`). A rank writes its results to a
+file; each test compares its part with a single-process fit. An exception in a rank fails the
+tests with its traceback.
 """
 
 import socket
@@ -195,36 +196,10 @@ def _uneven(rank: int) -> dict[str, Any]:
     return out
 
 
-def test_all_reduce_matches_single_process(tmp_path):
-    results = _spawn(_uneven, tmp_path)
-
-    for name, approx in _methods().items():
-        want = _by_hand(approx, _batches())
-        _close(results[0][name], want)
-        _identical([r[name] for r in results])
-
-    assert int(results[0]["diag"]["count"]) == 50
-
-    for r in results:
-        local, total = r["grads"]
-
-        for a, b in zip(local, total, strict=True):
-            torch.testing.assert_close(a, b)
-
-
 def _one_empty(rank: int) -> dict[str, Any]:
     shard = _batches() if rank == 0 else []
 
     return {k: _by_hand(m, shard) for k, m in _methods().items()}
-
-
-def test_rank_without_batches(tmp_path):
-    results = _spawn(_one_empty, tmp_path)
-
-    for name, approx in _methods().items():
-        want = _by_hand(approx, _batches())
-        _close(results[1][name], want)
-        _identical([r[name] for r in results])
 
 
 def _front(batches: list[lk.Batch]) -> dict[str, Any]:
@@ -244,8 +219,50 @@ def _front_rank(rank: int) -> dict[str, Any]:
     return _front(batches[:3] if rank == 0 else batches[3:])
 
 
-def test_laplace_front_door_two_ranks(tmp_path):
-    results = _spawn(_front_rank, tmp_path)
+WORKERS = {"uneven": _uneven, "one_empty": _one_empty, "front": _front_rank}
+
+
+def _every_worker(rank: int) -> dict[str, Any]:
+    return {name: worker(rank) for name, worker in WORKERS.items()}
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory) -> dict[str, list[Any]]:
+    """Each worker's results on each rank, from one spawn (a spawn takes seconds)."""
+
+    results = _spawn(_every_worker, tmp_path_factory.mktemp("ranks"))
+
+    return {name: [r[name] for r in results] for name in WORKERS}
+
+
+def test_all_reduce_matches_single_process(ranks):
+    results = ranks["uneven"]
+
+    for name, approx in _methods().items():
+        want = _by_hand(approx, _batches())
+        _close(results[0][name], want)
+        _identical([r[name] for r in results])
+
+    assert int(results[0]["diag"]["count"]) == 50
+
+    for r in results:
+        local, total = r["grads"]
+
+        for a, b in zip(local, total, strict=True):
+            torch.testing.assert_close(a, b)
+
+
+def test_rank_without_batches(ranks):
+    results = ranks["one_empty"]
+
+    for name, approx in _methods().items():
+        want = _by_hand(approx, _batches())
+        _close(results[1][name], want)
+        _identical([r[name] for r in results])
+
+
+def test_laplace_front_door_two_ranks(ranks):
+    results = ranks["front"]
     want = _front(_batches())
 
     assert float(want["n_data"]) == 50.0
