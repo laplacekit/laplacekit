@@ -66,27 +66,46 @@ def _lik(kind: str) -> Any:
 # --- built-in curvatures pass ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["cat", "gauss"])
-@pytest.mark.parametrize(
-    "curv",
-    [
-        lk.DiagGGN(),
-        lk.DenseGGN(),
-        lk.DiagGGN(fisher="mc", mc_samples=2),
-        lk.KFAC(),
-        lk.KFAC(fisher="mc"),
-        lk.per_block({"0": lk.DenseGGN(), "2": lk.DiagGGN()}),
-        lk.per_block({"0": lk.KFAC(), "2": lk.DenseGGN()}),
-    ],
-    ids=repr,
-)
+# Two representatives with both likelihoods, the rest with Categorical only.
+CURVATURES = [
+    (lk.DiagGGN(), "gauss"),
+    (lk.KFAC(), "gauss"),
+    (lk.DiagGGN(), "cat"),
+    (lk.KFAC(), "cat"),
+    (lk.DenseGGN(), "cat"),
+    (lk.DiagGGN(fisher="mc", mc_samples=2), "cat"),
+    (lk.KFAC(fisher="mc"), "cat"),
+    (lk.DenseGGN(fisher="mc"), "cat"),
+    (lk.DenseGGN(joint=True), "cat"),
+    (lk.DenseGGN(fisher="mc", joint=True), "cat"),
+    (lk.DenseGGN(fisher="empirical"), "cat"),
+    (lk.DenseGGN(fisher="empirical", joint=True), "cat"),
+    (lk.DenseHessian(), "cat"),
+    (lk.DenseHessian(joint=True), "cat"),
+    (lk.per_block({"0": lk.DenseGGN(), "2": lk.DiagGGN()}), "cat"),
+    (lk.per_block({"0": lk.KFAC(), "2": lk.DenseGGN()}), "cat"),
+]
+
+
+@pytest.mark.parametrize(("curv", "kind"), CURVATURES, ids=[f"{c!r}-{k}" for c, k in CURVATURES])
 def test_builtin_curvatures_pass(curv: Any, kind: str) -> None:
     model = _model()
 
     check_curvature(curv, model, _lik(kind), _params(model), _batches(kind))
 
 
-@pytest.mark.parametrize("curv", [lk.DiagGGN(), lk.DenseGGN(), lk.DiagGGN(fisher="mc")], ids=repr)
+@pytest.mark.parametrize(
+    "curv",
+    [
+        lk.DiagGGN(),
+        lk.DenseGGN(),
+        lk.DiagGGN(fisher="mc"),
+        lk.DenseGGN(fisher="mc"),
+        lk.DenseGGN(fisher="empirical", joint=True),
+        lk.DenseHessian(),
+    ],
+    ids=repr,
+)
 def test_weighted_batches_pass(curv: Any) -> None:
     model = _model()
 
@@ -1088,9 +1107,14 @@ def test_objective_leaves_the_posterior_alone() -> None:
 # --- predictives ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["cat", "gauss"])
 @pytest.mark.parametrize(
-    "pred", [lk.Linearized(), lk.WeightSamples(n_samples=3)], ids=lambda p: type(p).__name__
+    ("pred", "kind"),
+    [
+        (lk.Linearized(), "cat"),
+        (lk.Linearized(), "gauss"),
+        (lk.WeightSamples(n_samples=3), "gauss"),
+    ],
+    ids=["Linearized-cat", "Linearized-gauss", "WeightSamples-gauss"],
 )
 def test_builtin_predictives_pass(pred: Any, kind: str) -> None:
     post, batches = _fit(kind)

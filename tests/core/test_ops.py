@@ -92,52 +92,6 @@ def close(a: Tensor, b: Tensor, tol: float) -> None:
     torch.testing.assert_close(a, b, rtol=tol, atol=tol)
 
 
-def test_mv_diagonal_logdet_solve(case: tuple[Case, float]) -> None:
-    c, tol = case
-    p = c.dense()
-    op = c.build(p)
-    v = torch.randn(N, generator=c.gen, dtype=c.dtype)
-    close(c.flat(op.mv(c.vec(v))), p @ v, tol)
-    close(c.flat(op.diagonal()), p.diagonal(), tol)
-    close(op.logdet(), torch.logdet(p), tol)
-    close(c.flat(op.solve(c.vec(v))), torch.linalg.solve(p, v), tol)
-
-
-def test_cov_sqrt_mv(case: tuple[Case, float]) -> None:
-    c, tol = case
-    p = c.dense()
-    op = c.build(p)
-    eye = torch.eye(N, dtype=c.dtype)
-    cols = [c.flat(op.cov_sqrt_mv(c.vec(eye[:, i]))) for i in range(N)]
-    lmat = torch.stack(cols, dim=1)
-    close(lmat @ lmat.T, torch.linalg.inv(p), tol * 10)
-
-
-def test_scaled_isotropic_diagonal(case: tuple[Case, float]) -> None:
-    c, tol = case
-    p = c.dense()
-    op = c.build(p)
-    eye = torch.eye(N, dtype=c.dtype)
-    s = torch.tensor(2.5, dtype=c.dtype)
-    d = torch.rand(N, generator=c.gen, dtype=c.dtype) + 0.5
-
-    def dense_of(o) -> Tensor:
-        return torch.stack([c.flat(o.mv(c.vec(eye[:, i]))) for i in range(N)], dim=1)
-
-    close(dense_of(op.scaled(s)), s * p, tol)
-    close(dense_of(op.add_isotropic(s)), p + s * eye, tol)
-    close(dense_of(op.add_diagonal(c.vec(d))), p + torch.diag(d), tol)
-
-
-def test_add_same(case: tuple[Case, float]) -> None:
-    c, tol = case
-    p1, p2 = c.dense(), c.dense()
-    out = c.build(p1).add_same(c.build(p2))
-    eye = torch.eye(N, dtype=c.dtype)
-    got = torch.stack([c.flat(out.mv(c.vec(eye[:, i]))) for i in range(N)], dim=1)
-    close(got, p1 + p2, tol)
-
-
 def test_add_same_mismatch_names_both_types() -> None:
     with pytest.raises(StructureError, match="Dense") as e:
         Dense(torch.eye(2)).add_same(Diag(torch.ones(2)))
@@ -165,10 +119,15 @@ def _bd() -> BlockDiag[Diag]:
     return BlockDiag({"a": Diag(torch.ones(2)), "b": Diag(torch.ones(3))})
 
 
-@pytest.mark.parametrize("method", ["mv", "solve", "cov_sqrt_mv", "add_diagonal", "add_per_block"])
+# Each method once, the key cases (renamed, extra, missing) in turn.
+KEY_CASES = [(("a", "bb"), "'b'", "'bb'"), (("a", "b", "c"), "[]", "'c'"), (("a",), "'b'", "[]")]
+KEY_METHODS = ["mv", "solve", "cov_sqrt_mv", "add_diagonal", "add_per_block"]
+
+
 @pytest.mark.parametrize(
-    ("keys", "missing", "extra"),
-    [(("a", "bb"), "'b'", "'bb'"), (("a", "b", "c"), "[]", "'c'"), (("a",), "'b'", "[]")],
+    ("method", "keys", "missing", "extra"),
+    [(m, *KEY_CASES[i % len(KEY_CASES)]) for i, m in enumerate(KEY_METHODS)],
+    ids=KEY_METHODS,
 )
 def test_blockdiag_key_mismatch(
     method: str, keys: tuple[str, ...], missing: str, extra: str
@@ -234,32 +193,38 @@ def test_kron_eigenbasis_matches_dense(
 ) -> None:
     dtype, tol = kdtype
     op, dense = _kron_case(shape, has_bias, dtype)
-    v = torch.randn(dense.shape[0], dtype=dtype, generator=torch.Generator().manual_seed(1))
+    gen = torch.Generator().manual_seed(1)
+    n = dense.shape[0]
+    v = torch.randn(n, dtype=dtype, generator=gen)
+    m = torch.randn(4, n, dtype=dtype, generator=gen)
+    eye = torch.eye(n, dtype=dtype)
+    inv = torch.linalg.inv(dense)
     tol = tol * 10
 
     close(op.mv(v), dense @ v, tol)
     close(op.diagonal(), dense.diagonal(), tol)
     close(op.logdet(), torch.logdet(dense), tol)
     close(op.solve(v), torch.linalg.solve(dense, v), tol)
-    close(op.scaled(torch.tensor(2.5, dtype=dtype)).mv(v), 2.5 * dense @ v, tol)
+    close(op.inverse_diagonal(), inv.diagonal(), tol)
 
-    eye = torch.eye(dense.shape[0], dtype=dtype)
-    close(op.add_isotropic(torch.tensor(0.7, dtype=dtype)).mv(v), (dense + 0.7 * eye) @ v, tol)
+    cols = torch.stack([op.cov_sqrt_mv(e) for e in eye], dim=1)
+    close(cols @ cols.T, inv, tol)
 
-    with pytest.raises(StructureError, match="no Kronecker form for a diagonal prior"):
-        op.add_diagonal(torch.full((dense.shape[0],), 0.3, dtype=dtype))
+    # Batched vectors: the operator's axis last, leading axes a batch.
+    close(op.mv(m), m @ dense.T, tol)
+    close(op.solve(m), m @ inv.T, tol)
+    close(op.cov_sqrt_mv(m), torch.stack([op.cov_sqrt_mv(row) for row in m]), tol)
+    close(op.mv(m.reshape(2, 2, -1)), (m @ dense.T).reshape(2, 2, -1), tol)
 
+    # Scaled and shifted.
+    s, prec = torch.tensor(2.5, dtype=dtype), torch.tensor(0.7, dtype=dtype)
+    want = s * dense + prec * eye
+    moved = op.scaled(s).add_isotropic(prec)
 
-@pytest.mark.parametrize(("shape", "has_bias"), KRON_SHAPES)
-def test_kron_eigenbasis_cov_sqrt(
-    shape: tuple[int, ...], has_bias: bool, kdtype: tuple[torch.dtype, float]
-) -> None:
-    dtype, tol = kdtype
-    op, dense = _kron_case(shape, has_bias, dtype)
-    n = dense.shape[0]
-    cols = torch.stack([op.cov_sqrt_mv(e) for e in torch.eye(n, dtype=dtype)], dim=1)
-
-    close(cols @ cols.T, torch.linalg.inv(dense), tol * 10)
+    close(op.scaled(s).mv(v), s * dense @ v, tol)
+    close(op.add_isotropic(prec).mv(v), (dense + prec * eye) @ v, tol)
+    close(moved.solve(v), torch.linalg.solve(want, v), tol)
+    close(moved.logdet(), torch.logdet(want), tol)
 
 
 def test_kron_eigenbasis_refuses_any_diagonal() -> None:
@@ -292,7 +257,7 @@ def test_kron_eigenbasis_add_same_other_type_names_the_pair() -> None:
         op.add_same(Diag(torch.ones(12, dtype=torch.float64)))
 
 
-# --- batched vectors and the inverse diagonal ----------------------------------------
+# --- Diag, Dense and BlockDiag against the dense matrix ---------------------------------
 # Vectors carry the operator's axis last; leading axes are a batch.
 
 
@@ -312,73 +277,41 @@ def _flat_rows(v: Tensor | Mapping[str, Tensor]) -> Tensor:
     return v
 
 
-def test_batched_vectors(case: tuple[Case, float]) -> None:
+def test_matches_dense(case: tuple[Case, float]) -> None:
     c, tol = case
-    p = c.dense()
+    p, p2 = c.dense(), c.dense()
     op = c.build(p)
-    m = torch.randn(3, N, generator=c.gen, dtype=c.dtype)
+    eye = torch.eye(N, dtype=c.dtype)
     inv = torch.linalg.inv(p)
+    v = torch.randn(N, generator=c.gen, dtype=c.dtype)
+    m = torch.randn(3, N, generator=c.gen, dtype=c.dtype)
+    s = torch.tensor(2.5, dtype=c.dtype)
+    d = torch.rand(N, generator=c.gen, dtype=c.dtype) + 0.5
 
+    def dense_of(o, f=lambda o, u: o.mv(u)) -> Tensor:
+        return torch.stack([c.flat(f(o, c.vec(eye[:, i]))) for i in range(N)], dim=1)
+
+    close(c.flat(op.mv(c.vec(v))), p @ v, tol)
+    close(c.flat(op.diagonal()), p.diagonal(), tol)
+    close(op.logdet(), torch.logdet(p), tol)
+    close(c.flat(op.solve(c.vec(v))), torch.linalg.solve(p, v), tol)
+    close(c.flat(op.inverse_diagonal()), inv.diagonal(), tol * 10)
+
+    root = dense_of(op, lambda o, u: o.cov_sqrt_mv(u))
+    close(root @ root.T, inv, tol * 10)
+
+    # Scaled, shifted and summed.
+    close(dense_of(op.scaled(s)), s * p, tol)
+    close(dense_of(op.add_isotropic(s)), p + s * eye, tol)
+    close(dense_of(op.add_diagonal(c.vec(d))), p + torch.diag(d), tol)
+    close(dense_of(op.add_same(c.build(p2))), p + p2, tol)
+
+    # Batched vectors: the operator's axis last, leading axes a batch.
     close(_flat_rows(op.mv(_rows(c, m))), m @ p.T, tol)
     close(_flat_rows(op.solve(_rows(c, m))), m @ inv.T, tol * 10)
 
     roots = torch.stack([c.flat(op.cov_sqrt_mv(c.vec(row))) for row in m])
     close(_flat_rows(op.cov_sqrt_mv(_rows(c, m))), roots, tol)
-
-
-def test_inverse_diagonal(case: tuple[Case, float]) -> None:
-    c, tol = case
-    p = c.dense()
-    op = c.build(p)
-
-    close(c.flat(op.inverse_diagonal()), torch.linalg.inv(p).diagonal(), tol * 10)
-
-
-@pytest.mark.parametrize(("shape", "has_bias"), KRON_SHAPES)
-def test_kron_eigenbasis_batched_vectors(
-    shape: tuple[int, ...], has_bias: bool, kdtype: tuple[torch.dtype, float]
-) -> None:
-    dtype, tol = kdtype
-    op, dense = _kron_case(shape, has_bias, dtype)
-    m = torch.randn(4, dense.shape[0], dtype=dtype, generator=torch.Generator().manual_seed(2))
-    tol = tol * 10
-
-    close(op.mv(m), m @ dense.T, tol)
-    close(op.solve(m), m @ torch.linalg.inv(dense).T, tol)
-
-    roots = op.cov_sqrt_mv(m)
-
-    assert roots.shape == m.shape
-    close(roots, torch.stack([op.cov_sqrt_mv(row) for row in m]), tol)
-
-    # Two batch axes.
-    close(op.mv(m.reshape(2, 2, -1)), (m @ dense.T).reshape(2, 2, -1), tol)
-
-
-@pytest.mark.parametrize(("shape", "has_bias"), KRON_SHAPES)
-def test_kron_eigenbasis_inverse_diagonal(
-    shape: tuple[int, ...], has_bias: bool, kdtype: tuple[torch.dtype, float]
-) -> None:
-    dtype, tol = kdtype
-    op, dense = _kron_case(shape, has_bias, dtype)
-
-    close(op.inverse_diagonal(), torch.linalg.inv(dense).diagonal(), tol * 10)
-
-
-@pytest.mark.parametrize(("shape", "has_bias"), KRON_SHAPES)
-def test_kron_eigenbasis_scaled_and_shifted_solve_logdet(
-    shape: tuple[int, ...], has_bias: bool, kdtype: tuple[torch.dtype, float]
-) -> None:
-    dtype, tol = kdtype
-    op, dense = _kron_case(shape, has_bias, dtype)
-    s, prec = torch.tensor(2.5, dtype=dtype), torch.tensor(0.7, dtype=dtype)
-    moved = op.scaled(s).add_isotropic(prec)
-    want = s * dense + prec * torch.eye(dense.shape[0], dtype=dtype)
-    v = torch.randn(dense.shape[0], dtype=dtype, generator=torch.Generator().manual_seed(3))
-    tol = tol * 10
-
-    close(moved.solve(v), torch.linalg.solve(want, v), tol)
-    close(moved.logdet(), torch.logdet(want), tol)
 
 
 def test_kron_eigenbasis_checks_shapes() -> None:

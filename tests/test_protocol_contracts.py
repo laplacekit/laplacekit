@@ -2,7 +2,6 @@
 
 import inspect
 
-import pytest
 import torch
 from typing_extensions import is_protocol
 
@@ -15,17 +14,24 @@ PROTOCOLS = [
 ABSTRACT = [p for p in PROTOCOLS if p.__abstractmethods__]
 
 
-def test_the_required_methods_are_abstract():
+def test_a_subclass_missing_a_method_cannot_be_built():
     assert core.Likelihood.__abstractmethods__ == {"log_prob"}
     assert len(ABSTRACT) >= 20, [p.__name__ for p in ABSTRACT]
 
+    buildable = []
 
-@pytest.mark.parametrize("protocol", ABSTRACT, ids=lambda p: p.__name__)
-def test_a_subclass_missing_a_method_cannot_be_built(protocol):
-    missing = type(f"Incomplete{protocol.__name__}", (protocol,), {})
+    for protocol in ABSTRACT:
+        missing = type(f"Incomplete{protocol.__name__}", (protocol,), {})
 
-    with pytest.raises(TypeError, match="abstract method"):
-        missing()
+        try:
+            missing()
+        except TypeError as e:
+            if "abstract method" not in str(e):
+                buildable.append(f"{protocol.__name__}: {e}")
+        else:
+            buildable.append(protocol.__name__)
+
+    assert not buildable, buildable
 
 
 def test_a_complete_subclass_and_a_plain_class_both_work():

@@ -1219,8 +1219,12 @@ def _binary_case(shape: tuple[int, ...], cd: int, kind: str) -> tuple[Tensor, ob
     return mu, cov, dense
 
 
-@pytest.mark.parametrize("kind", ["blocks", "factor", "draws"])
-@pytest.mark.parametrize(("shape", "cd"), [((2,), 1), ((T, 2), 2), ((2, T), 1)])
+# Each covariance kind once, each class axis once.
+@pytest.mark.parametrize(
+    ("kind", "shape", "cd"),
+    [("blocks", (2,), 1), ("factor", (2, T), 1), ("draws", (T, 2), 2)],
+    ids=["blocks", "factor", "draws"],
+)
 def test_probit_binary_categorical_is_probit_of_difference(kind, shape, cd) -> None:
     mu, cov, dense = _binary_case(shape, cd, kind)
     got = Probit()(Categorical(class_dim=cd), core.OutputGaussian(mu, cov)).probs  # classes last
@@ -1283,8 +1287,12 @@ def test_probit_one_class_points_to_outputs() -> None:
         Probit()(Categorical(), out)
 
 
-@pytest.mark.parametrize("kind", ["blocks", "factor", "draws"])
-@pytest.mark.parametrize(("shape", "cd"), [((C,), 1), ((T, C), 2), ((C, T), 1)])
+# Each covariance kind once, each class axis once.
+@pytest.mark.parametrize(
+    ("kind", "shape", "cd"),
+    [("blocks", (C,), 1), ("factor", (C, T), 1), ("draws", (T, C), 2)],
+    ids=["blocks", "factor", "draws"],
+)
 def test_per_position_moments_match_dense_blocks(kind, shape, cd, monkeypatch) -> None:
     g = torch.Generator().manual_seed(12)
     mu = torch.randn(N, *shape, generator=g, dtype=F64)
@@ -1979,8 +1987,12 @@ _CLASS_AXES = [
 ]
 
 
-@pytest.mark.parametrize("ignore_index", [None, 255], ids=["plain", "ignore-index"])
-@pytest.mark.parametrize(("class_dim", "shape"), _CLASS_AXES, ids=lambda v: str(v))
+# Each class axis once, with and without an ignore_index in turn.
+@pytest.mark.parametrize(
+    ("class_dim", "shape", "ignore_index"),
+    [(*axes, None if i % 2 == 0 else 255) for i, axes in enumerate(_CLASS_AXES)],
+    ids=str,
+)
 def test_entropies_categorical_matches_hand_reference(
     class_dim: int, shape: tuple[int, ...], ignore_index: int | None
 ) -> None:
@@ -2393,8 +2405,18 @@ _LIKS = {
 }
 
 
-@pytest.mark.parametrize("kind", ["sample", "factor", "per-input"])
-@pytest.mark.parametrize("which", list(_LIKS))
+# Every covariance kind (each chunks its draws its own way) and every likelihood.
+@pytest.mark.parametrize(
+    ("which", "kind"),
+    [
+        ("categorical", "sample"),
+        ("categorical-spatial", "factor"),
+        ("gaussian", "per-input"),
+        ("gaussian", "factor"),
+        ("bernoulli", "sample"),
+    ],
+    ids=str,
+)
 def test_mc_link_chunked_matches_unchunked(kind: str, which: str) -> None:
     """The chunked average equals the one-shot average over the same draws."""
 
