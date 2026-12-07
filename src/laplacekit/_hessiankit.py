@@ -379,7 +379,7 @@ def diag_factors(
     $$v_\pm = \tfrac{1}{2} (a e_c \pm H e_c / a), \qquad
     (J^\top v_+)^2 - (J^\top v_-)^2 = (J^\top e_c) (J^\top H e_c),$$
 
-    with $a = \lVert H e_c \rVert^{1/2}$ per example, which keeps both halves of the same
+    with $a = \lVert H e_c \rVert_\infty^{1/2}$ per example, which keeps both halves of the same
     size. No eigendecomposition is needed, so the factors stay differentiable when $H$ has
     repeated eigenvalues. With `"empirical"` there is one factor, the score
     $\nabla_f \log p(y \mid f)$, and `entries` is not read. Each applies the likelihood's
@@ -436,9 +436,10 @@ def diag_factors(
             continue
 
         h = hess.mv(e)
-        # Any a > 0 gives the same product; this one balances the two halves.
-        size = h.detach().square().flatten(1).sum(1).clamp_min(torch.finfo(f.dtype).tiny)
-        a = size.pow(0.25).reshape(-1, *[1] * (f.ndim - 1))
+        # Any a > 0 gives the same product; this one balances the two halves. The largest
+        # entry, unlike a norm, can't overflow or underflow when squared.
+        size = h.detach().abs().flatten(1).amax(1).clamp_min(torch.finfo(f.dtype).tiny)
+        a = size.sqrt().reshape(-1, *[1] * (f.ndim - 1))
         vectors += [(a * e + h / a) / 2, (a * e - h / a) / 2]
 
     v = torch.stack(vectors)

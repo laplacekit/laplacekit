@@ -2803,3 +2803,26 @@ def test_hooked_diag_chunks_the_output_factors(opts, hk_blocks):
     tiny = curvature._DiagSplit(fisher=fisher, observed=observed, chunk_bytes=1)
     _assert_same_diag(tiny.finalize(fold(tiny, params, ctx, batch)), want)
     assert len(hk_blocks) == 15
+
+
+@pytest.mark.parametrize("sigma", [1e-12, 1e12])
+def test_hooked_observed_diag_at_extreme_scales_in_float32(sigma, hk_blocks):
+    """The signed factors are scaled without squaring H e_c, which would overflow or
+    underflow in float32 here; they match the float64 autograd path."""
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randn(12, 3, dtype=torch.float64)
+    lik = Gaussian(sigma=sigma)
+
+    ctx, params = _probed(model, lik, x, y)
+    ref = _autograd({"observed": True})
+    want = torch.cat(list(fold(ref, params, ctx, _split(x, y, k=1)).sum.values()))
+
+    model = model.float()
+    ctx, params = _probed(model, lik, x.float(), y.float())
+    method = DiagGGN(observed=True)
+    got = torch.cat(list(fold(method, params, ctx, _split(x.float(), y.float(), k=1)).sum.values()))
+
+    assert hk_blocks and torch.isfinite(got).all()
+    assert float((got.double() - want).abs().max() / want.abs().max()) < 1e-5
