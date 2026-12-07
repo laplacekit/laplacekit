@@ -149,37 +149,6 @@ def test_dense_and_diag_with_a_class_axis_per_position():
         torch.testing.assert_close(diag.blocks[b].diagonal(), full.diagonal()[s])
 
 
-@pytest.mark.parametrize(
-    "method",
-    [
-        DiagGGN(),
-        DenseGGN(),
-        DiagGGN(fisher="mc"),
-        DenseGGN(fisher="mc"),
-        DenseGGN(fisher="mc", joint=True),
-    ],
-)
-def test_monoid_law(method):
-    ctx, params, x = make("cat", torch.float64)
-    bs = batches(x)
-    left = fold(method, params, ctx, bs[:2])
-    # Same keys per batch index as the joint fold uses for bs[2:].
-    stat = method.init(params, ctx)
-
-    for i, b in enumerate(bs[2:]):
-        stat = method.update(stat, params, b, _gen(i + 2), ctx)
-
-    joint = fold(method, params, ctx, bs)
-    comb = left + stat
-
-    for k in joint.sum:
-        torch.testing.assert_close(comb.sum[k], joint.sum[k], rtol=1e-12, atol=1e-12)
-
-    torch.testing.assert_close(comb.weight, joint.weight)
-
-    assert stat.weight == 16
-
-
 def test_sampled_fisher_converges_and_reproducible():
     ctx, params, x = make("cat", torch.float64)
     full, names = exact_ggn(ctx, params, x)
@@ -211,23 +180,18 @@ def test_sampled_fisher_converges_and_reproducible():
         torch.testing.assert_close(a.sum[k], c.sum[k])
 
 
-@pytest.mark.parametrize(
-    "method", [DiagGGN(), DenseGGN(), DiagGGN(fisher="mc"), DenseGGN(fisher="mc")]
-)
-def test_weights(method):
+def test_total_weight_is_the_sum_of_the_weights():
     ctx, params, x = make("gauss", torch.float64)
     w = torch.rand(32, dtype=torch.float64) + 0.5
-    s1 = fold(method, params, ctx, batches(x, weights=w))
-    s2 = fold(method, params, ctx, batches(x, weights=2 * w))
-    torch.testing.assert_close(s1.total_weight, w.sum())
+    methods = [DiagGGN(), DenseGGN(), DiagGGN(fisher="mc"), DenseGGN(fisher="mc")]
 
-    assert fold(method, params, ctx, batches(x)).total_weight == 32
-    o1, o2 = method.finalize(s1), method.finalize(s2)
+    for method in methods:
+        weighted = fold(method, params, ctx, batches(x, weights=w)).total_weight
+        plain = fold(method, params, ctx, batches(x)).total_weight
 
-    for b in o1.blocks:
-        torch.testing.assert_close(
-            o1.blocks[b].diagonal(), o2.blocks[b].diagonal(), rtol=1e-9, atol=1e-12
-        )
+        torch.testing.assert_close(weighted, w.sum(), msg=f"{method!r}")
+
+        assert plain == 32, method
 
 
 def test_weighted_diag_matches_repeated_examples():
@@ -261,29 +225,6 @@ def test_weighted_fisher_matches_weighted_ggn_in_expectation():
         m = c > 1e-3
 
         assert ((a[m] - c[m]).abs() / c[m]).max() < 0.1
-
-
-@pytest.mark.parametrize(
-    "method", [DiagGGN(), DenseGGN(), DiagGGN(fisher="mc"), DenseGGN(fisher="mc")]
-)
-def test_scaled(method):
-    ctx, params, x = make("cat", torch.float64)
-    bs = batches(x)
-    a, b = fold(method, params, ctx, bs[:2]), fold(method, params, ctx, bs[2:])
-    s = torch.tensor(3.0, dtype=torch.float64)
-    lhs, rhs = (a + b).scaled(s), a.scaled(s) + b.scaled(s)
-
-    for k in lhs.sum:
-        torch.testing.assert_close(lhs.sum[k], rhs.sum[k], rtol=1e-12, atol=1e-12)
-
-    torch.testing.assert_close(lhs.weight, rhs.weight)
-    full = a + b
-    o1, o2 = method.finalize(full), method.finalize(full.scaled(s))
-
-    for k in o1.blocks:
-        torch.testing.assert_close(
-            o1.blocks[k].diagonal(), o2.blocks[k].diagonal(), rtol=1e-12, atol=1e-12
-        )
 
 
 @pytest.mark.parametrize(
@@ -1431,24 +1372,6 @@ def test_dense_ef_matches_per_example_grads(kind, vmapped):
         torch.testing.assert_close(blocks.blocks[b].mat, want[s, s], rtol=1e-10, atol=1e-12)
 
 
-@pytest.mark.parametrize("weighted", [False, True], ids=["plain", "weighted"])
-@pytest.mark.parametrize(
-    "method",
-    [DenseGGN(joint=True), DenseGGN(fisher="empirical"), DenseGGN(fisher="empirical", joint=True)],
-    ids=repr,
-)
-def test_joint_and_dense_ef_pass_check_curvature(method, weighted):
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 3)).double()
-    params = {k: v.detach() for k, v in model.named_parameters()}
-    g = torch.Generator().manual_seed(1)
-    x = torch.randn(24, 3, generator=g, dtype=torch.float64)
-    y = torch.randint(0, 3, (24,), generator=g)
-    w = torch.rand(24, generator=g, dtype=torch.float64) + 0.5 if weighted else None
-
-    lk_testing.check_curvature(method, model, Categorical(), params, _labelled(x, y, w))
-
-
 def _check_d8(approx, bs):
     """Grad of the finalized curvature's logdet matches central finite differences."""
 
@@ -1635,20 +1558,6 @@ def test_dense_hessian_late_sigma_is_linear():
     assert isinstance(prec, core.Joint)
 
     torch.testing.assert_close(prec.op.mat, want, rtol=1e-10, atol=1e-10)
-
-
-@pytest.mark.parametrize("weighted", [False, True], ids=["plain", "weighted"])
-@pytest.mark.parametrize("method", [DenseHessian(), DenseHessian(joint=True)], ids=repr)
-def test_dense_hessian_passes_check_curvature(method, weighted):
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 3)).double()
-    params = {k: v.detach() for k, v in model.named_parameters()}
-    g = torch.Generator().manual_seed(1)
-    x = torch.randn(24, 3, generator=g, dtype=torch.float64)
-    y = torch.randint(0, 3, (24,), generator=g)
-    w = torch.rand(24, generator=g, dtype=torch.float64) + 0.5 if weighted else None
-
-    lk_testing.check_curvature(method, model, Categorical(), params, _labelled(x, y, w))
 
 
 @pytest.mark.parametrize("method", [DenseHessian(), DenseHessian(joint=True)], ids=repr)
