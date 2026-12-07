@@ -268,33 +268,33 @@ def _own_entry(proto: type) -> dict | None:
     return None
 
 
-@pytest.mark.parametrize("path", sorted(_protocols()))
-def test_every_protocol_has_its_own_entry(path):
-    """Core protocols get their own entry. A plugin's sit on its module page, unless dunder."""
+def test_protocol_entries():
+    """Core protocols get their own entry; a plugin's sit on its module page, unless dunder.
 
-    proto = _protocols()[path]
-    dunder = any(name.startswith("_") for name in get_protocol_members(proto))
+    quartodoc hides `_` names, so an entry for a protocol with dunder members
+    (`__call__`, `__add__`) lists them under `members:`; other entries don't.
+    """
 
-    if path.startswith("laplacekit.") or dunder:
-        assert _own_entry(proto) is not None, path
+    problems = []
 
+    for path, proto in sorted(_protocols().items()):
+        wanted = get_protocol_members(proto)
+        dunder = any(name.startswith("_") for name in wanted)
+        entry = _own_entry(proto)
 
-@pytest.mark.parametrize("path", sorted(_protocols()))
-def test_protocol_entries_render_every_member(path):
-    """quartodoc hides `_` names, so dunder members (`__call__`, `__add__`) need `members:`."""
+        if entry is None:
+            if path.startswith("laplacekit.") or dunder:
+                problems.append(f"{path}: no entry of its own")
 
-    proto = _protocols()[path]
-    entry = _own_entry(proto)
-    wanted = get_protocol_members(proto)
+            continue
 
-    if entry is None:
-        return  # a plugin protocol on its module page, see test_every_protocol_has_its_own_entry
+        if not dunder and "members" in entry:
+            problems.append(f"{path}: lists members but has no dunder ones")
 
-    if not any(name.startswith("_") for name in wanted):
-        assert "members" not in entry, path
-        return
+        if dunder and set(entry.get("members", [])) != wanted:
+            problems.append(f"{path}: members {entry.get('members')} != {sorted(wanted)}")
 
-    assert set(entry.get("members", [])) == wanted, path
+    assert not problems, "\n".join(problems)
 
 
 def test_protocols_are_found():
