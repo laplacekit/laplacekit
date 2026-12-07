@@ -336,9 +336,11 @@ class FactorCov:
         r = fac.shape[-1]
 
         # Under autograd, in-place writes into one buffer would each copy the whole output
-        # gradient in backward; concatenating keeps backward linear in the draws.
+        # gradient in backward; concatenating keeps backward linear in the draws. A single
+        # chunk needs neither: it is the result, with no buffer to copy it into.
         tracked = torch.is_grad_enabled() and fac.requires_grad
-        draws = fac.new_empty(0) if tracked else fac.new_empty(n_samples, *fac.shape[:-1])
+        listed = tracked or n_samples <= _FACTOR_DRAW_CHUNK
+        draws = fac.new_empty(0) if listed else fac.new_empty(n_samples, *fac.shape[:-1])
         chunks = []
 
         # At most `_FACTOR_DRAW_CHUNK` rows of normals at a time: the rank can be large.
@@ -351,18 +353,18 @@ class FactorCov:
             del z
 
             # Without autograd, one buffer filled in place: no second, concatenated copy.
-            if tracked:
+            if listed:
                 chunks.append(chunk)
             else:
                 draws[a : a + k] = chunk
                 del chunk
 
-        if tracked:
+        if listed:
             # Zero draws: project zero normals, so the empty result stays in the graph.
             if not chunks:
                 return torch.einsum("...r,sr->s...", fac, fac.new_zeros(0, r))
 
-            return torch.cat(chunks)
+            return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
 
         return draws
 
