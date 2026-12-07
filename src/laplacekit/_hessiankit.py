@@ -367,16 +367,23 @@ def diag_factors(
     generator: torch.Generator | None,
     inputs: Inputs,
     targets: Targets | None,
+    entries: range,
 ) -> hk.OutputFactors:
-    r"""Output factors for the diagonal GGN, one per entry of an example's output.
+    r"""Output factors for the diagonal GGN, for some entries of an example's output.
 
-    With `"exact"`, the factors are $A e_c$ for each basis vector $e_c$ of an example's
-    whole output (every position and class), with $A A^\top = H$ the likelihood's square
-    root (`output_hessian`). With `observed`, they come from the eigendecomposition of the
-    observed Hessian at the targets, with a sign each, since it can be indefinite. With
-    `"empirical"`, the one factor is the score $\nabla_f \log p(y \mid f)$. Each applies
-    the likelihood's masks, as `output_hessian` and `log_prob` do, so masked positions
-    get zero factors.
+    An entry is one position and class of an example's output, in row-major order. With
+    `"exact"`, entry $c$ gets the factor $A e_c$, with $A A^\top = H$ the likelihood's
+    square root (`output_hessian`). With `observed`, $H$ is the observed Hessian at the
+    targets, which can be indefinite, and entry $c$ gets two factors with opposite signs,
+
+    $$v_\pm = \tfrac{1}{2} (a e_c \pm H e_c / a), \qquad
+    (J^\top v_+)^2 - (J^\top v_-)^2 = (J^\top e_c) (J^\top H e_c),$$
+
+    with $a = \lVert H e_c \rVert^{1/2}$ per example, which keeps both halves of the same
+    size. No eigendecomposition is needed, so the factors stay differentiable when $H$ has
+    repeated eigenvalues. With `"empirical"` there is one factor, the score
+    $\nabla_f \log p(y \mid f)$, and `entries` is not read. Each applies the likelihood's
+    masks, as `output_hessian` and `log_prob` do, so masked positions get zero factors.
 
     Args:
         lik: The likelihood.
@@ -386,10 +393,11 @@ def diag_factors(
         generator: Passed to `output_hessian`; the closed form draws nothing.
         inputs: The batch's inputs, for the likelihood's mask.
         targets: The batch's targets. Needed by `observed` and `"empirical"`.
+        entries: The entries to give factors for, within `range(f[0].numel())`.
 
     Returns:
-        The factors, `[E, *f.shape]`, with $E$ the entries of one example's output for
-        `"exact"` and one for `"empirical"`.
+        The factors, `[K, *f.shape]`: one per entry with `"exact"`, two with `observed`,
+        and one in all with `"empirical"`.
 
     Raises:
         CapabilityError: `observed` or `"empirical"` without targets.
@@ -400,35 +408,45 @@ def diag_factors(
             what = 'DiagGGN(fisher="empirical")' if fisher == "empirical" else "observed=True"
             raise CapabilityError(f"{what} needs targets, but the batch has none")
 
-        return _target_factors(lik, f, observed=observed, inputs=inputs, targets=targets)
+    if fisher == "empirical":
+        with torch.enable_grad():
+            x = f if f.requires_grad else f.detach().requires_grad_()
+            per = log_prob(lik, x, cast(Targets, targets), inputs)
+            (score,) = torch.autograd.grad(per.sum(), x, create_graph=f.requires_grad)
 
-    hess = output_hessian(
-        lik, f, generator=generator, inputs=inputs, targets=targets, fisher="exact"
-    )
+        return hk.OutputFactors(score.unsqueeze(0))
+
+    if observed:
+        hess = observed_output_hessian(lik, f, cast(Targets, targets), inputs=inputs)
+    else:
+        hess = output_hessian(
+            lik, f, generator=generator, inputs=inputs, targets=targets, fisher="exact"
+        )
+
     event = f[0].numel()
     vectors: list[Tensor] = []
 
-    for c in range(event):
+    for c in entries:
         e = torch.zeros(f.shape[0], event, dtype=f.dtype, device=f.device)
         e[:, c] = 1
-        vectors.append(hess.sqrt_mv(e.reshape(f.shape)))
+        e = e.reshape(f.shape)
 
-    return hk.OutputFactors(torch.stack(vectors))
+        if not observed:
+            vectors.append(hess.sqrt_mv(e))
+            continue
 
+        h = hess.mv(e)
+        # Any a > 0 gives the same product; this one balances the two halves.
+        size = h.detach().square().flatten(1).sum(1).clamp_min(torch.finfo(f.dtype).tiny)
+        a = size.pow(0.25).reshape(-1, *[1] * (f.ndim - 1))
+        vectors += [(a * e + h / a) / 2, (a * e - h / a) / 2]
 
-def _target_factors(
-    lik: Likelihood, f: Tensor, *, observed: bool, inputs: Inputs, targets: Targets
-) -> hk.OutputFactors:
-    """The observed Hessian's signed eigenvectors, or the score at the targets."""
+    v = torch.stack(vectors)
 
-    if observed:
-        hess = observed_output_hessian(lik, f, targets, inputs=inputs)
+    if not observed:
+        return hk.OutputFactors(v)
 
-        return hk.from_dense(hess.dense(), tuple(f.shape[1:]))
+    signs = torch.ones(v.shape[:2], dtype=f.dtype, device=f.device)
+    signs[1::2] = -1
 
-    with torch.enable_grad():
-        x = f if f.requires_grad else f.detach().requires_grad_()
-        per = log_prob(lik, x, targets, inputs)
-        (score,) = torch.autograd.grad(per.sum(), x, create_graph=f.requires_grad)
-
-    return hk.OutputFactors(score.unsqueeze(0))
+    return hk.OutputFactors(v, signs)

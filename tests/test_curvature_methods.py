@@ -2718,3 +2718,88 @@ def test_hooked_diag_is_differentiable_by_hand():
 
     for g, w in zip(grads(DiagGGN()), grads(_autograd({})), strict=True):
         torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
+
+
+def _masked_seq():
+    model, _, x, y = _hooked_net("seq")
+    y = y.clone()
+    y[0, 1] = y[3, :] = y[7, 4] = -100
+
+    return model, Categorical(ignore_index=-100), x, y
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+@pytest.mark.parametrize("case", ["seq", "masked"])
+def test_hooked_diag_is_differentiable_on_positions(opts, case):
+    """D8 on sequence logits, masked or not: finite gradients equal to the autograd path's.
+
+    The observed Hessian of several positions has repeated (zero) eigenvalues, so its
+    factors must not come from an eigendecomposition."""
+
+    model, lik, x, y = _hooked_net("seq") if case == "seq" else _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grads(method):
+        p = {k: v.clone().requires_grad_() for k, v in params.items()}
+        stat = fold(method, p, ctx, bs)
+        total = sum((v * torch.arange(v.numel(), dtype=v.dtype)).sum() for v in stat.sum.values())
+
+        return torch.autograd.grad(total, list(p.values()))
+
+    for g, w in zip(grads(DiagGGN(**opts)), grads(_autograd(opts)), strict=True):
+        assert torch.isfinite(g).all()
+        torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_hooked_diag_float32_matches_autograd(observed):
+    model, lik, x, y = _masked_seq()
+    model = model.float()
+    x = x.float()
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    opts = {"observed": observed}
+
+    got = DiagGGN(**opts).finalize(fold(DiagGGN(**opts), params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    for b in want.blocks:
+        torch.testing.assert_close(
+            got.blocks[b].diagonal(), want.blocks[b].diagonal(), rtol=1e-5, atol=1e-7
+        )
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}])
+def test_hooked_diag_chunks_the_output_factors(opts, hk_blocks):
+    """The factors are bounded in bytes: `chunk_bytes` sets how many output entries go
+    into each hessiankit run, and the chunks add up to the unchunked diagonal."""
+
+    model, lik, x, y = _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    batch = _split(x, y, k=1)
+    fisher = "empirical" if opts.get("fisher") else "exact"
+    observed = bool(opts.get("observed"))
+    whole = curvature._DiagSplit(fisher=fisher, observed=observed)
+
+    want = whole.finalize(fold(whole, params, ctx, batch))
+    assert len(hk_blocks) == 1
+
+    # One output entry (5 positions x 3 classes = 15 per example) is 12 x 15 float64
+    # numbers per factor; exact has one factor per entry, observed two.
+    per_entry = (2 if observed else 1) * 12 * 15 * 8
+
+    for entries, runs in ((1, 15), (4, 4), (15, 1), (100, 1)):
+        hk_blocks.clear()
+        method = curvature._DiagSplit(
+            fisher=fisher, observed=observed, chunk_bytes=entries * per_entry
+        )
+        _assert_same_diag(method.finalize(fold(method, params, ctx, batch)), want)
+
+        assert len(hk_blocks) == runs
+
+    # Below one entry's bytes, each run still takes one entry.
+    hk_blocks.clear()
+    tiny = curvature._DiagSplit(fisher=fisher, observed=observed, chunk_bytes=1)
+    _assert_same_diag(tiny.finalize(fold(tiny, params, ctx, batch)), want)
+    assert len(hk_blocks) == 15

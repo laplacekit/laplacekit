@@ -81,6 +81,10 @@ DENSE_MAX_PARAMS = 4096
 # one batch-summed gradient, so a single draw is very noisy.
 _LARGE_EVENT_MC_SAMPLES = 32
 
+# Bytes of output factors per hessiankit run of the diagonal, as hessiankit's own bound on
+# per-example gradients.
+_DIAG_CHUNK_BYTES = 2**28
+
 _OutputHessianKind = TypeAliasType("_OutputHessianKind", Literal["exact", "mc", "observed"])
 r"""`"exact"`: the likelihood's closed form. `"mc"`: the MC Fisher with `mc_samples` draws
 from the batch's generator. `"observed"`: the Hessian of $-\log p(y \mid f)$ at the batch's targets,
@@ -1172,13 +1176,20 @@ class _DiagSplit:
     layer from its inputs and output gradients. The other blocks take the per-example
     autograd path (`_DiagJacobian`, or `_DiagEmpirical`). Both give the same numbers.
 
+    The output factors of a batch take $K N E$ numbers for $K$ factors per output entry,
+    $N$ examples and $E$ entries per example, so hessiankit runs on chunks of entries
+    whose factors fit in `chunk_bytes`, and the chunks' sums add up.
+
     Args:
         fisher: `"exact"` or `"empirical"`.
         observed: The observed Hessian at the targets, with `"exact"`.
+        chunk_bytes: Upper bound on the bytes of output factors per hessiankit run,
+            except that a run always takes one output entry.
     """
 
     fisher: Literal["exact", "empirical"] = static(default="exact")
     observed: bool = static(default=False)
+    chunk_bytes: int = static(default=_DIAG_CHUNK_BYTES)
 
     def _autograd(self) -> "_DiagJacobian | _DiagEmpirical":
         if self.fisher == "empirical":
@@ -1229,31 +1240,65 @@ class _DiagSplit:
         if hooked:
             p, c = _restricted(params, ctx, hooked)
 
-            def factors(f: Tensor) -> Any:
-                return _hessiankit.diag_factors(
-                    ctx.likelihood,
-                    f,
-                    fisher=self.fisher,
-                    observed=self.observed,
-                    generator=generator,
-                    inputs=batch.inputs,
-                    targets=batch.targets,
-                )
+            for b, v in self._hooked(p, c, batch, generator, hooked).items():
+                sums[b] = stat.sum[b] + v.to(stat.weight.dtype)
 
-            res = _hessiankit.run(
-                c, p, batch, factors, blocks=hooked, what="DiagGGN", diagonal=True
+        return SumStat(sums, stat.weight + w.sum())
+
+    def _hooked(
+        self,
+        params: Params,
+        ctx: FitContext,
+        batch: Batch,
+        generator: torch.Generator,
+        blocks: tuple[str, ...],
+    ) -> dict[str, Tensor]:
+        """The batch's diagonal sums of `blocks` from hessiankit, in chunks of output entries.
+
+        Each run takes as many entries as keep its factors within `chunk_bytes`, at least
+        one. The first run learns the output's size.
+        """
+
+        per_entry = 2 if self.observed else 1
+        state: dict[str, int] = {}
+        start = 0
+        sums: dict[str, Tensor] = {}
+
+        def factors(f: Tensor) -> Any:
+            event = 1 if self.fisher == "empirical" else f[0].numel()
+            size = per_entry * f.numel() * f.element_size()
+            step = state.setdefault("step", max(1, self.chunk_bytes // size))
+            state["event"] = event
+
+            return _hessiankit.diag_factors(
+                ctx.likelihood,
+                f,
+                fisher=self.fisher,
+                observed=self.observed,
+                generator=generator,
+                inputs=batch.inputs,
+                targets=batch.targets,
+                entries=range(start, min(start + step, event)),
             )
 
-            for b in hooked:
+        while not state or start < state["event"]:
+            res = _hessiankit.run(
+                ctx, params, batch, factors, blocks=blocks, what="DiagGGN", diagonal=True
+            )
+
+            for b in blocks:
                 d = res.diagonal[b]
                 per = {f"{b}.weight": d.weight}
 
                 if d.bias is not None:
                     per[f"{b}.bias"] = d.bias
 
-                sums[b] = stat.sum[b] + c.layout.flatten(per, b).to(stat.weight.dtype)
+                flat = ctx.layout.flatten(per, b)
+                sums[b] = flat if b not in sums else sums[b] + flat
 
-        return SumStat(sums, stat.weight + w.sum())
+            start += state["step"]
+
+        return sums
 
     def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
         r"""$\bar{C}$ per block, as `Diag` operators."""
