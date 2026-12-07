@@ -113,6 +113,8 @@ for _ in range(500):
     loss.backward()
     opt.step()
 
+pairs.eval()
+
 print("final loss:", round(loss.item(), 3))
 
 # %% [markdown]

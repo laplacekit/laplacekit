@@ -79,6 +79,8 @@ for _ in range(300):
     nn.functional.cross_entropy(model(x), y).backward()
     opt.step()
 
+model.eval()
+
 lik = lk.Categorical()
 print("parameters:", sum(p.numel() for p in model.parameters()))
 

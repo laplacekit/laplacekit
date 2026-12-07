@@ -60,6 +60,8 @@ for _ in range(1000):
     nn.functional.mse_loss(model(x), y).backward()
     opt.step()
 
+model.eval()
+
 left = x.squeeze() < 4
 d1, d2 = [(x[left], y[left])], [(x[~left], y[~left])]
 

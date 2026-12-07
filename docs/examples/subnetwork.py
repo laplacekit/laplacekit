@@ -93,6 +93,8 @@ for _ in range(3000):
     (loss / len(x)).backward()
     opt.step()
 
+model.eval()
+
 print("weights:", sum(p.numel() for p in model.parameters()))
 
 # %% [markdown]

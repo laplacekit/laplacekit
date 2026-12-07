@@ -137,6 +137,8 @@ for _ in range(300):
     nn.functional.cross_entropy(model(x), y).backward()
     opt.step()
 
+model.eval()
+
 for prior in (weight_bias(), lk.priors.Isotropic(1.0)):
     post = lk.laplace(
         model,

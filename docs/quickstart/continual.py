@@ -35,6 +35,7 @@ for _ in range(1000):
 # Both have a `log_prob` over the parameters.
 
 # %%
+model.eval()
 last = {"2.weight": model[2].weight, "2.bias": model[2].bias}
 
 

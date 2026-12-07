@@ -250,7 +250,7 @@ class EosPooled(torch.nn.Module):
 # %%
 task = lk.transformers.SequenceClassification(attention=None)
 post = lk.transformers.laplace_lora(
-    EosPooled(t5), batches(x, labels), task=task
+    EosPooled(t5).eval(), batches(x, labels), task=task
 )
 
 # %% [markdown]
