@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 import laplacekit as lk
@@ -1350,6 +1351,28 @@ def test_unrecorded_rows_keep_today_for_explicit_kfac():
 
     for b in want.a:
         torch.testing.assert_close(got.a[b], want.a[b], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["circular", "reflect", "replicate"])
+def test_conv_a_uses_the_layers_own_padding(mode):
+    """A Conv2d with `padding_mode` other than zeros: A holds the patches of the input
+    padded as the layer pads it. Curvlinops 3.0.1 (laplacekit 1.4) padded with zeros."""
+
+    torch.manual_seed(0)
+    conv = nn.Conv2d(3, 2, 3, stride=2, padding=1, padding_mode=mode, bias=False)
+    net = nn.Sequential(conv, nn.Flatten(), nn.Linear(2 * 3 * 3, 3)).double().eval()
+    x, y = torch.randn(5, 3, 6, 6, dtype=torch.float64), torch.randint(0, 3, (5,))
+    ctx, params = _ctx_of(net, x, y)
+    got = fold(KFAC(), params, ctx, [Batch(x, y)]).a["0"]
+
+    def a_of(patches: Tensor) -> Tensor:
+        return torch.einsum("nit,njt->ij", patches, patches) / patches.shape[-1]
+
+    padded = F.unfold(F.pad(x, (1, 1, 1, 1), mode=mode), 3, stride=2)
+    zeros = F.unfold(x, 3, stride=2, padding=1)
+
+    torch.testing.assert_close(got, a_of(padded), rtol=1e-12, atol=1e-12)
+    assert not torch.allclose(got, a_of(zeros))
 
 
 # --- form and input_positions -----------------------------------------------------------

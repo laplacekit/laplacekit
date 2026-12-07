@@ -6,7 +6,8 @@ across batches. `finalize` returns a `KronEigenbasis` per block.
 
 By default the factors are those of Curvlinops 3.0.1 (KFAC-expand, every position in the
 input factor, one gradient factor for a grouped convolution), so the numbers are those of
-laplacekit 1.4. `form` and `input_positions` choose otherwise.
+laplacekit 1.4, except for a Conv2d with a `padding_mode` other than zeros, whose patches
+are now padded as the layer pads them. `form` and `input_positions` choose otherwise.
 """
 
 import math
@@ -299,7 +300,7 @@ class KFAC:
     $\nabla_f \log p(y \mid f)$ at a target $y$ drawn from the model or at the batch's own
     target. $w_n$ is the example's weight (`Batch.weights`, 1 without them) and
     $W = \sum_n w_n$. A grouped convolution gets one $G$ and an $A$ averaged over its
-    groups.
+    groups. A Conv2d's patches are padded as the layer pads them (`padding_mode`).
 
     The class axis can be anywhere (`Categorical(class_dim=1)` for logits
     `[N, C, H, W]`). A weight of $k$ counts the example $k$ times.
