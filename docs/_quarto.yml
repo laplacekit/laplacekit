@@ -292,7 +292,8 @@ quartodoc:
       contents:
         - DiagGGN
         - DenseGGN
-        - DenseHessian
+        - name: DenseHessian
+          include_inherited: true
         - LowRankGGN
         - KFAC
         - per_block

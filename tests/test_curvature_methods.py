@@ -1003,9 +1003,9 @@ def test_observed_needs_targets_even_without_caps():
 
 def test_mc_fisher_diag_and_dense_agree_and_use_the_generator():
     ctx, params, x, _ = _hetero()
-    bs = batches(x, k=2)
-    # The per-example MC Fisher diagonal, against the dense one with the same draws.
-    diag = lk.curvature._DiagJacobian(output_hessian="mc", mc_samples=3)
+    bs = batches(x, k=6)
+    # The MC Fisher diagonal on one example per batch, against the dense one with the same draws.
+    diag = DiagGGN(fisher="mc", mc_samples=3)
     dense = DenseGGN(fisher="mc", mc_samples=3)
     a = diag.finalize(fold(diag, params, ctx, bs))
     b = dense.finalize(fold(dense, params, ctx, bs))

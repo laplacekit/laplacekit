@@ -51,6 +51,26 @@ Monte Carlo Fisher, from targets drawn from the model (`mc_samples` draws). `"em
 the empirical Fisher, from the batch's own targets."""
 
 
+def _check_fisher(method: object, fisher: str, observed: bool = False) -> None:
+    name = type(method).__name__
+
+    if fisher not in ("exact", "mc", "empirical"):
+        raise ValueError(f'{name} takes fisher="exact", "mc" or "empirical", got {fisher!r}')
+
+    if observed and fisher != "exact":
+        raise ValueError(f'{name}: observed=True replaces the Fisher, so it needs fisher="exact"')
+
+
+def _check_mc(method: object, fisher: str, mc_samples: int | None) -> None:
+    name = type(method).__name__
+
+    if mc_samples is not None and fisher != "mc":
+        raise ValueError(f'{name}: mc_samples only applies to fisher="mc", got fisher={fisher!r}')
+
+    if mc_samples is not None and mc_samples < 1:
+        raise ValueError(f"{name} needs mc_samples >= 1, got {mc_samples}")
+
+
 _MODULE = "module."
 
 
@@ -200,6 +220,54 @@ def _unsupported(lik: Likelihood) -> str | None:
         f"KFAC supports Categorical, Gaussian and Bernoulli likelihoods, got "
         f"{type(lik).__name__}; use DiagGGN or DenseGGN"
     )
+
+
+def _loss_spec(
+    lik: Likelihood, y: Tensor, empirical: bool, dtype: torch.dtype
+) -> tuple[nn.CrossEntropyLoss | nn.BCEWithLogitsLoss | nn.MSELoss, float, Tensor]:
+    """Curvlinops' loss for `lik`, the scale of its gradient factor, and the targets.
+
+    With `empirical`, `y` is the batch's targets. Else it is the outputs f: the exact and
+    MC Fisher never read the targets, but Curvlinops needs their shape, so they are zeros.
+    """
+
+    if isinstance(lik, Categorical):
+        loss = nn.CrossEntropyLoss(reduction="sum")
+
+        # Class indices as long. Zeros take f's shape without the class axis, which
+        # `_Wrapped` moves to dim 1.
+        if empirical:
+            return loss, 1.0, y.long()
+
+        shape = list(y.shape)
+        del shape[lik.class_dim % y.ndim]
+
+        return loss, 1.0, torch.zeros(shape, dtype=torch.long, device=y.device)
+
+    if isinstance(lik, Bernoulli):
+        # Its output Hessian, and the square of its score sigmoid(f) - y, are ours. BCE takes
+        # soft labels, so the targets are floats.
+        if not empirical:
+            return nn.BCEWithLogitsLoss(reduction="sum"), 1.0, torch.zeros_like(y)
+
+        lik.check_targets(y)  # `update` may be called outside the fit's check
+
+        return nn.BCEWithLogitsLoss(reduction="sum"), 1.0, y.to(dtype)
+
+    if not empirical:
+        # Curvlinops' output Hessian is 2 I on the whitened outputs; ours is 1 / sigma^2,
+        # which the whitening applies (sigma is 1 for the unit Gaussian of a late fit).
+        return nn.MSELoss(reduction="sum"), 0.5, torch.zeros_like(y)
+
+    # The loss gradient is 2 (f - y) on the whitened f and y, so the score is
+    # (y - f) / sigma^2. A late sigma can't reach here: `init` refuses it
+    # (`requires.late_scale` is False). A per-output sigma whitens y like f.
+    whitened = _whitened(lik)
+
+    if whitened is not None:
+        y = y / _sigma_like(whitened, y)
+
+    return nn.MSELoss(reduction="sum"), 0.25, y
 
 
 def _same(live: Tensor, passed: Tensor) -> bool:
@@ -365,16 +433,8 @@ class KFAC:
     mc_samples: int | None = static(default=None)
 
     def __post_init__(self) -> None:
-        if self.fisher not in ("exact", "mc", "empirical"):
-            raise ValueError(f'KFAC takes fisher="exact", "mc" or "empirical", got {self.fisher!r}')
-
-        if self.mc_samples is not None and self.fisher != "mc":
-            raise ValueError(
-                f'KFAC: mc_samples only applies to fisher="mc", got fisher={self.fisher!r}'
-            )
-
-        if self.mc_samples is not None and self.mc_samples < 1:
-            raise ValueError(f"KFAC needs mc_samples >= 1, got {self.mc_samples}")
+        _check_fisher(self, self.fisher)
+        _check_mc(self, self.fisher, self.mc_samples)
 
     @staticmethod
     def supports(
@@ -544,51 +604,13 @@ class KFAC:
         data_x = dict(cast(Mapping[str, Any], x)) if isinstance(x, Mapping) else cast(Any, x)
         size = batch.size
 
-        if isinstance(lik, Categorical):
-            loss: nn.Module = nn.CrossEntropyLoss(reduction="sum")
-            out_scale = 1.0
-        elif isinstance(lik, Bernoulli):
-            # Its output Hessian, and the square of its score sigmoid(f) - y, are ours.
-            loss = nn.BCEWithLogitsLoss(reduction="sum")
-            out_scale = 1.0
-        elif empirical:
-            loss = nn.MSELoss(reduction="sum")
-            # The loss gradient is 2 (f - y) on the whitened f and y, so the score is
-            # (y - f) / sigma^2. A late sigma can't reach here: `init` refuses it
-            # (`requires.late_scale` is False).
-            out_scale = 0.25
-        else:
-            loss = nn.MSELoss(reduction="sum")
-            # Curvlinops' output Hessian is 2 I on the whitened outputs; ours is 1 / sigma^2,
-            # which the whitening applies (sigma is 1 for the unit Gaussian of a late fit).
-            out_scale = 0.5
-
         if empirical:
-            # The real targets: class indices as long for a Categorical (whose class axis
-            # `_Wrapped` moves to dim 1), floats for a Bernoulli (BCE takes soft labels),
-            # the targets as given for a Gaussian, whitened like f for a per-output sigma.
             y = cast(Tensor, batch.targets)
-            whitened = _whitened(lik)
-
-            if isinstance(lik, Categorical):
-                y = y.long()
-            elif isinstance(lik, Bernoulli):
-                lik.check_targets(y)  # `update` may be called outside the fit's check
-                y = y.to(live[names[0]].dtype)
-            elif whitened is not None:
-                y = y / _sigma_like(whitened, y)
         else:
-            # The exact and MC Fisher never read the targets, but Curvlinops needs their
-            # shape: class indices are f's shape without the class axis.
             with torch.no_grad():
-                f = cast(Tensor, ctx.model(params, x))
+                y = cast(Tensor, ctx.model(params, x))
 
-            if isinstance(lik, Categorical):
-                shape = list(f.shape)
-                del shape[lik.class_dim % f.ndim]
-                y = torch.zeros(shape, dtype=torch.long, device=f.device)
-            else:
-                y = torch.zeros_like(f)
+        loss, out_scale, y = _loss_spec(lik, y, empirical, live[names[0]].dtype)
 
         saved = {n: live[n].requires_grad for n in names}
         hooks = _HookIds(wrapped)
