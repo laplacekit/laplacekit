@@ -7,6 +7,8 @@
   // Production (laplacekit.org) serves the latest release's docs, built from docs-release.
   // Other branches, main included, get preview URLs from Workers Builds.
   "preview_urls": true,
+  // Non-production builds deploy with `wrangler preview`, which needs this block (empty is fine).
+  "previews": {},
   "assets": {
     "directory": "./docs/_site",
     "not_found_handling": "single-page-application"

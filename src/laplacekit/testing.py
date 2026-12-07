@@ -744,27 +744,12 @@ def _try_add(prior: PriorWithCovariance, op: Operator[Any]) -> Operator[Any] | N
 
 
 def _check_tunable(prior: TunablePrior) -> None:
-    sel: object = prior.tunable()
-    picked = tuple(sel.values()) if isinstance(sel, Mapping) else (sel,)
-    leaves = tree_leaves(prior)
+    """`core.check_tunable`, failing as a law."""
 
-    for t in picked:
-        if not isinstance(t, Tensor):
-            raise _fail(
-                "tunable",
-                f"tunable() must return a tensor or a mapping of tensors, got {type(t).__name__}",
-                prior,
-            )
-
-        if not any(t is leaf for leaf in leaves):
-            raise _fail(
-                "tunable",
-                "tunable() returned a tensor that is not a leaf of the prior (a copy?)",
-                prior,
-            )
-
-        if not bool((t > 0).all()):
-            raise _fail("tunable", "tunable() must return positive tensors", prior)
+    try:
+        core.check_tunable(prior)
+    except core.StructureError as err:
+        raise _fail("tunable", str(err), prior) from err
 
 
 def check_prior(prior: PriorWithCovariance, params: Params) -> None:

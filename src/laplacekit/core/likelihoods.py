@@ -10,7 +10,7 @@ the fit (the Gaussian's `sigma`), so tuning them never refits.
 """
 
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import EllipsisType
 from typing import Literal, Protocol, cast, runtime_checkable
 
@@ -422,6 +422,18 @@ LikelihoodTree = TypeAliasType("LikelihoodTree", Likelihood | Mapping[str, "Like
 """A model returning a dict of outputs gets a dict of likelihoods."""
 
 
+def _leaf_likelihoods(
+    lik: LikelihoodTree, path: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], Likelihood]]:
+    """Each leaf likelihood of `lik` with its key path, in the mapping's order."""
+
+    if isinstance(lik, Mapping):
+        for k, sub in lik.items():
+            yield from _leaf_likelihoods(sub, (*path, k))
+    else:
+        yield path, lik
+
+
 @pytree
 class DenseOutputHessian:
     """Per-example dense output Hessian.
@@ -582,18 +594,7 @@ def _input_mask(lik: Likelihood, f: Outputs, inputs: Inputs | None) -> Tensor | 
     if inputs is None or not isinstance(lik, HasMask):
         return None
 
-    mask = lik.mask(f, inputs)
-
-    if mask is None:
-        return None
-
-    if mask.dtype != torch.bool:
-        raise StructureError(
-            f"{type(lik).__name__}.mask returned a {mask.dtype} tensor; the mask must be bool "
-            "(True where a position counts), e.g. `attention_mask.bool()`"
-        )
-
-    return mask
+    return _checked_bool(lik.mask(f, inputs), f"{type(lik).__name__}.mask", "attention_mask.bool()")
 
 
 def _target_mask(lik: Likelihood, targets: Targets | None) -> Tensor | None:
@@ -602,15 +603,18 @@ def _target_mask(lik: Likelihood, targets: Targets | None) -> Tensor | None:
     if not isinstance(lik, HasTargetMask):
         return None
 
-    mask = lik.target_mask(targets)
+    name = f"{type(lik).__name__}.target_mask"
 
-    if mask is None:
-        return None
+    return _checked_bool(lik.target_mask(targets), name, "y != ignore_index")
 
-    if mask.dtype != torch.bool:
+
+def _checked_bool(mask: Tensor | None, source: str, example: str) -> Tensor | None:
+    """`mask` itself, or `StructureError` when it is not bool; `source` returned it."""
+
+    if mask is not None and mask.dtype != torch.bool:
         raise StructureError(
-            f"{type(lik).__name__}.target_mask returned a {mask.dtype} tensor; the mask must "
-            "be bool (True where a position counts), e.g. `y != ignore_index`"
+            f"{source} returned a {mask.dtype} tensor; the mask must be bool (True where a "
+            f"position counts), e.g. `{example}`"
         )
 
     return mask

@@ -225,36 +225,27 @@ def _undocumented_returns(module: str) -> list[str]:
     return problems
 
 
-@pytest.mark.parametrize("module", MODULES)
-def test_has_docstring(module: str) -> None:
-    problems = _missing_docstrings(module)
-
-    assert not problems, "\n".join(problems)
-
-
-@pytest.mark.parametrize("module", MODULES)
-def test_args_cover_parameters(module: str) -> None:
-    problems = _mismatched_args(module)
-
-    assert not problems, "\n".join(problems)
-
-
-@pytest.mark.parametrize("module", MODULES)
-def test_returns_documented(module: str) -> None:
-    problems = _undocumented_returns(module)
-
-    assert not problems, "\n".join(problems)
-
-
-@pytest.mark.parametrize("module", MODULES)
-def test_no_control_chars(module: str) -> None:
-    bad = [
-        item.qualname
+def _control_chars(module: str) -> list[str]:
+    return [
+        f"{item.qualname}: control characters (a missing r prefix?)"
         for item in _items(module)
         if any(ord(c) < 0x20 and c != "\n" for c in item.obj.__doc__ or "")
     ]
 
-    assert not bad, f"control characters (a missing r prefix?): {bad}"
+
+@pytest.mark.parametrize("module", MODULES)
+def test_docstrings(module: str) -> None:
+    """Every public item has a docstring, documents its args and returns, and
+    holds no control characters."""
+
+    problems = (
+        _missing_docstrings(module)
+        + _mismatched_args(module)
+        + _undocumented_returns(module)
+        + _control_chars(module)
+    )
+
+    assert not problems, "\n".join(problems)
 
 
 def test_field_defaults_are_not_methods() -> None:

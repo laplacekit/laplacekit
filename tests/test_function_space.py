@@ -1,6 +1,8 @@
 """Function-space Laplace with a subset of data, against dense weight-space references."""
 
+import copy
 import dataclasses
+import functools
 
 import pytest
 import torch
@@ -44,10 +46,26 @@ def trained(x, y, out: int, loss) -> nn.Module:
     return model
 
 
-def classifier(n: int = 24):
+@functools.cache
+def _classifier(n: int):
     x, y = blobs(n)
+    model = trained(x, y, 3, nn.functional.cross_entropy)
 
-    return trained(x, y, 3, nn.functional.cross_entropy), x, y
+    return model, x, y, torch.get_rng_state()
+
+
+def classifier(n: int = 24):
+    """A classifier trained on `blobs(n)`, once per `n`: each call gets copies, grads
+    included, and the global RNG state that training left."""
+
+    model, x, y, rng = _classifier(n)
+    torch.set_rng_state(rng)
+    out = copy.deepcopy(model)
+
+    for a, b in zip(out.parameters(), model.parameters(), strict=True):
+        a.grad = None if b.grad is None else b.grad.clone()
+
+    return out, x.clone(), y.clone()
 
 
 def loader(x, y, k: int = 3):

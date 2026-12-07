@@ -96,17 +96,8 @@ def attention_mask_4d(
 
     real = attention_mask.bool()
 
-    # Under vmap the mask can't be read. A row without real tokens would attend to nothing.
-    if not is_transformed(real):
-        empty = (~real.any(dim=1)).nonzero().flatten().tolist()
-
-        if empty:
-            rows = ", ".join(str(i) for i in empty)
-            noun = "row" if len(empty) == 1 else "rows"
-
-            raise lk.StructureError(
-                f"attention_mask_4d needs a real token in every row; none in {noun} {rows}"
-            )
+    # A row without real tokens would attend to nothing.
+    check_real_rows(real, "attention_mask_4d")
 
     keep = real[:, None, None, :].expand(-1, 1, q, keys)
 
@@ -117,3 +108,21 @@ def attention_mask_4d(
     zero = torch.zeros((), dtype=dtype, device=real.device)
 
     return torch.where(keep, zero, torch.finfo(dtype).min)
+
+
+def check_real_rows(real: Tensor, what: str, /) -> None:
+    """Raise `StructureError` when a row of the mask `[N, L]` has no real token.
+
+    Under `vmap` the mask can't be read, and the check is skipped.
+    """
+
+    if is_transformed(real):
+        return
+
+    empty = (~real.any(dim=1)).nonzero().flatten().tolist()
+
+    if empty:
+        rows = ", ".join(str(i) for i in empty)
+        noun = "row" if len(empty) == 1 else "rows"
+
+        raise lk.StructureError(f"{what} needs a real token in every row; none in {noun} {rows}")

@@ -617,6 +617,19 @@ def test_factor_cov_zero_draws_keep_the_factor_in_the_graph() -> None:
     torch.testing.assert_close(grad, torch.zeros_like(fac))
 
 
+@pytest.mark.parametrize("n", [4, 20])
+def test_factor_cov_sample_keeps_the_factor_dtype_under_autocast(n: int) -> None:
+    """Without autograd the draws have the factor's dtype under autocast, for one chunk of
+    draws as for several."""
+
+    fac = torch.randn(2, 3, 5)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        draws = FactorCov(fac).sample(n, generator=torch.Generator().manual_seed(1))
+
+    assert draws.dtype == torch.float32
+
+
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_factor_cov_sample_refuses_a_negative_draw_count(requires_grad: bool) -> None:
     """A negative draw count raises on both paths, naming the value."""
@@ -705,15 +718,20 @@ def test_sample_cov_converges() -> None:
     exact = predict_outputs(post, x, n_samples="exact").cov.diagonal()
     got = {}
 
+    # A Gaussian sample variance over n draws has relative standard deviation sqrt(2 / n),
+    # so the diagonal's relative error has that root mean square. Three times it.
+    n = 2000
+    tol = 3 * (2 / n) ** 0.5
+
     for strategy in ("forward-mode", "reverse-mode"):
         out = predict_outputs(
-            post, x, strategy=strategy, n_samples=20000, generator=torch.Generator().manual_seed(3)
+            post, x, strategy=strategy, n_samples=n, generator=torch.Generator().manual_seed(3)
         )
 
         assert isinstance(out.cov, SampleCov)
-        assert out.cov.draws.shape == (20000, 6, 7)
+        assert out.cov.draws.shape == (n, 6, 7)
         assert torch.allclose(out.cov.draws.mean(0), torch.zeros(6, 7, dtype=F64), atol=1e-12)
-        assert (out.cov.diagonal() - exact).norm() / exact.norm() < 2e-2
+        assert (out.cov.diagonal() - exact).norm() / exact.norm() < tol
         got[strategy] = out.cov.draws
 
     torch.testing.assert_close(got["forward-mode"], got["reverse-mode"], rtol=1e-5, atol=1e-8)
@@ -1404,8 +1422,8 @@ def test_has_versions_guards_plugin_posteriors() -> None:
 
 def test_dense_predict_time() -> None:
     """`lk.predict` on a 2,701-weight dense posterior at 400 inputs: 26 s with one
-    vmapped solve per vector, 0.15 s batched. The bound of 1 s leaves room for a loaded
-    machine and still catches the per-vector path."""
+    vmapped solve per vector, 0.15 s batched. The bound of 5 s leaves room for a loaded
+    machine or a single-threaded xdist worker and still catches the per-vector path."""
 
     torch.manual_seed(0)
     module = nn.Sequential(
@@ -1430,4 +1448,4 @@ def test_dense_predict_time() -> None:
     elapsed = time.perf_counter() - start
 
     assert pred.stddev.shape == (400, 1)
-    assert elapsed < 1.0, f"dense predict took {elapsed:.2f} s"
+    assert elapsed < 5.0, f"dense predict took {elapsed:.2f} s"

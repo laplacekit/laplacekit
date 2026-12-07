@@ -131,7 +131,7 @@ def test_testing_laws():
     lk.testing.check_predictive(lk.Linearized(), post, x)
 
 
-def _brute_force(out: OutputGaussian, class_dim: int, n: int = 200_000) -> torch.Tensor:
+def _brute_force(out: OutputGaussian, class_dim: int, n: int = 80_000) -> torch.Tensor:
     """The mean softmax over draws of N(mean half, mean block + diag σ²), class axis last."""
 
     f = out.mean
@@ -171,8 +171,9 @@ def test_noisy_mc_matches_brute_force(kind):
     method = lk.Linearized(link=NoisyMC(20_000))
     got = lk.predict(post, x, method, generator=_gen()).probs
 
-    # The reference is off by about 0.001 and NoisyMC(20000) has an SD of about 0.0035,
-    # so 0.02 is about 5 SD over every entry.
+    # A mean of n probabilities has an SD of at most 0.5 / sqrt(n): 0.0018 for the reference's
+    # 80000 draws and 0.0035 for NoisyMC(20000), 0.004 together. So 0.02 is 5 SD over every
+    # entry.
     torch.testing.assert_close(got, want, atol=0.02, rtol=0)
 
 

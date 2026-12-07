@@ -27,7 +27,7 @@ parameters into blocks by module prefix (`Layout.by_module`).
 
 import math
 from collections.abc import Iterable, Mapping
-from typing import Any, Self, cast
+from typing import Any, Protocol, Self, cast
 
 import torch
 from torch import Tensor
@@ -116,8 +116,29 @@ def _centred(mean: Params | None, params: Params) -> Params:
     return {k: x - mu[k] for k, x in params.items()}
 
 
+class _HasMean(Protocol):
+    @property
+    def mean(self) -> Params | None: ...
+
+
+class _Located:
+    """`location` of a prior with a `mean` field."""
+
+    def location(self: _HasMean, like: Params, /) -> Params:
+        """The mean, shaped like `like`.
+
+        Args:
+            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
+
+        Returns:
+            The mean, a parameter mapping.
+        """
+
+        return _location(self.mean, like)
+
+
 @pytree
-class Isotropic:
+class Isotropic(_Located):
     r"""Isotropic Gaussian prior $\mathcal{N}(\mu, \lambda^{-1} I)$ over all parameters.
 
     `Isotropic()` has precision 1. `Isotropic(10.0)` sets it.
@@ -156,18 +177,6 @@ class Isotropic:
             torch.zeros((), dtype=self.prior_precision.dtype, device=self.prior_precision.device),
         )
 
-    def location(self, like: Params, /) -> Params:
-        """The mean, shaped like `like`.
-
-        Args:
-            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
-
-        Returns:
-            The mean, a parameter mapping.
-        """
-
-        return _location(self.mean, like)
-
     def tunable(self) -> Tensor:
         """The precision.
 
@@ -204,7 +213,7 @@ class Isotropic:
 
 
 @pytree
-class Diagonal:
+class Diagonal(_Located):
     r"""Diagonal Gaussian prior $\mathcal{N}(\mu, \operatorname{diag}(\lambda)^{-1})$.
 
     On a per-block operator (`BlockDiag` or `Joint`), $\lambda$ is split in the operator's
@@ -278,18 +287,6 @@ class Diagonal:
 
         return _normal_log_prob(flat, self._vector(flat.numel())).sum()
 
-    def location(self, like: Params, /) -> Params:
-        """The mean, shaped like `like`.
-
-        Args:
-            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
-
-        Returns:
-            The mean, a parameter mapping.
-        """
-
-        return _location(self.mean, like)
-
     def tunable(self) -> Tensor:
         """The precisions.
 
@@ -358,7 +355,7 @@ class Diagonal:
 
 
 @pytree
-class Layerwise:
+class Layerwise(_Located):
     r"""Gaussian prior with one precision per block, $\prod_b \mathcal{N}(\mu_b, \lambda_b^{-1} I)$.
 
     Blocks group parameters by module prefix (`Layout.by_module`). Needs a per-block
@@ -459,18 +456,6 @@ class Layerwise:
         terms = (_normal_log_prob(x, lam[b]).sum() for b, items in blocks.items() for _, x in items)
 
         return sum(terms, torch.zeros(()))
-
-    def location(self, like: Params, /) -> Params:
-        """The mean, shaped like `like`.
-
-        Args:
-            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
-
-        Returns:
-            The mean, a parameter mapping.
-        """
-
-        return _location(self.mean, like)
 
     def tunable(self) -> Tensor | Mapping[str, Tensor]:
         """The precisions, by block, or the one shared by all blocks.
@@ -636,7 +621,7 @@ def _kron_sum(
 
 
 @pytree
-class KronSum:
+class KronSum(_Located):
     r"""A chain of KFAC posteriors as the prior of a KFAC fit, by summing Kronecker factors.
 
     The prior is $\mathcal{N}(\mu, (\Lambda_0 + S)^{-1})$, with $\Lambda_0$ the precision
@@ -739,20 +724,6 @@ class KronSum:
 
         return _chain_log_prob(self.base, self.summed, self.mean, params, dtype)
 
-    def location(self, like: Params, /) -> Params:
-        """The last posterior's mean.
-
-        Args:
-            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
-
-        Returns:
-            The mean, a parameter mapping.
-        """
-
-        check_location(self.mean, like)
-
-        return self.mean
-
     def add_precision_to(self, op: Op, /) -> Op:
         r"""The Kronecker sum of $S$ and `op`, plus the precision $\Lambda_0$ of `base`.
 
@@ -792,7 +763,7 @@ def _truncated(op: Joint[LowRankPlusDiag], rank: int) -> Joint[LowRankPlusDiag]:
 
 
 @pytree
-class LowRankSum:
+class LowRankSum(_Located):
     r"""A chain of `LowRankGGN` posteriors as the prior of a `LowRankGGN` fit, cut to a fixed rank.
 
     The prior is $\mathcal{N}(\mu, (\Lambda_0 + S)^{-1})$, with $\Lambda_0$ the precision
@@ -868,22 +839,19 @@ class LowRankSum:
         hint = "; for a KFAC posterior, use lk.priors.KronSum.of(post)"
         curvature = _low_rank(post.curvature, "the posterior's curvature", hint)
 
-        if rank is None and isinstance(post.prior, LowRankSum):
-            rank = post.prior.rank
-        elif rank is None:
-            rank = curvature.op.factor.shape[1]
-
-        if rank < 1:
-            raise ValueError(f"LowRankSum needs rank >= 1, got {rank}")
-
         scaled = curvature.scaled(_fit_scale(post))
 
         if isinstance(post.prior, LowRankSum):
+            rank = post.prior.rank if rank is None else rank
             summed = post.prior.summed.add_same(scaled)
             base = post.prior.base
         else:
+            rank = curvature.op.factor.shape[1] if rank is None else rank
             summed = scaled
             base = post.prior
+
+        if rank < 1:
+            raise ValueError(f"LowRankSum needs rank >= 1, got {rank}")
 
         return cls(_truncated(summed, rank), base, post.mean, rank)
 
@@ -908,20 +876,6 @@ class LowRankSum:
         return _chain_log_prob(
             self.base, self.summed, self.mean, params, self.summed.op.factor.dtype
         )
-
-    def location(self, like: Params, /) -> Params:
-        """The last posterior's mean.
-
-        Args:
-            like: Parameter mapping whose names, shapes, dtypes and devices the mean must have.
-
-        Returns:
-            The mean, a parameter mapping.
-        """
-
-        check_location(self.mean, like)
-
-        return self.mean
 
     def add_precision_to(self, op: Op, /) -> Op:
         r"""$\operatorname{trunc}_r(S + \text{op})$ plus the precision $\Lambda_0$ of `base`.

@@ -14,7 +14,7 @@ import dataclasses
 import math
 import sys
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import Any, Literal, cast
 
@@ -74,8 +74,8 @@ __all__ = [
 
 # Sampling predictives average this many draws of the outputs at a time; a
 # `HasSampleAverage` likelihood gets all of them at once. It equals the chunk in which
-# `FactorCov.sample` draws its normals, so the MC link matches `sample`'s draws.
-# Core's `_FACTOR_DRAW_CHUNK` must equal it: test_mc_link_chunked_matches_unchunked and
+# `FactorCov.sample` draws its normals, so the MC link's draws, `FactorCov.sample` called
+# per chunk, are those of one call: test_mc_link_chunked_matches_unchunked and
 # test_mc_link_factor_normals_flat_in_draws in tests/test_predictive.py check that.
 _DRAW_CHUNK = 8
 
@@ -94,24 +94,35 @@ def _noise(lik: Gaussian, like: Tensor) -> Tensor:
     return lik.sigma.to(device=like.device).expand_as(like)
 
 
-def _average(lik: Likelihood, f: Tensor) -> Distribution:
-    """Predictive from output draws `f` shaped [S, N, ...].
+def _gaussian(lik: Gaussian, mu: Tensor, var: Tensor) -> Distribution:
+    """The Normal with mean `mu` and variance `var` plus sigma^2, over `lik`'s event dims."""
+
+    d = Normal(mu, torch.sqrt(var + _noise(lik, mu) ** 2))
+
+    return Independent(d, lik.event_dims) if lik.event_dims > 0 else d
+
+
+def _average_draws(
+    lik: Likelihood, draws: Callable[[int], Iterator[Tensor]], n: int
+) -> Distribution:
+    """Predictive from `n` output draws, which `draws(k)` gives in chunks of k, each [k, N, ...].
 
     A `HasSampleAverage` likelihood (`Bernoulli`, or a plugin's subclass of `Categorical`)
-    averages all draws at once itself; the others go through `_average_chunks`.
+    averages all draws at once itself, in one chunk; the others go through `_average_chunks`,
+    `_DRAW_CHUNK` draws at a time.
     """
 
     if isinstance(lik, HasSampleAverage):
-        return lik.average(f)
+        return lik.average(next(draws(n)))
 
-    return _average_chunks(lik, iter(f.split(_DRAW_CHUNK)))
+    return _average_chunks(lik, draws(_DRAW_CHUNK))
 
 
 def _average_chunks(lik: Likelihood, chunks: Iterator[Tensor]) -> Distribution:
     """Predictive from output draws that come in chunks, each [k, N, ...].
 
     For a likelihood without `HasSampleAverage`, which needs all draws at once (see
-    `_average`). Categorical: mean of the softmax over draws. Gaussian: moment-matched
+    `_average_draws`). Categorical: mean of the softmax over draws. Gaussian: moment-matched
     Normal with variance Var_s(f) + sigma^2. Both keep one chunk at a time.
     """
 
@@ -131,20 +142,13 @@ def _average_chunks(lik: Likelihood, chunks: Iterator[Tensor]) -> Distribution:
 
     if isinstance(lik, Gaussian):
         mu, var = _moments(chunks)
-        d = Normal(mu, torch.sqrt(var + _noise(lik, mu) ** 2))
 
-        return Independent(d, lik.event_dims) if lik.event_dims > 0 else d
+        return _gaussian(lik, mu, var)
 
     raise CapabilityError(
         f"sampling predictives do not support {type(lik).__name__}: it needs an average "
         "method (HasSampleAverage)"
     )
-
-
-def _accumulator_dtype(device: torch.device) -> torch.dtype:
-    """The dtype `_moments` sums draws in, whatever their dtype: float64, or float32 on MPS."""
-
-    return wide_dtype(device)
 
 
 def _moments(chunks: Iterator[Tensor]) -> tuple[Tensor, Tensor]:
@@ -158,7 +162,7 @@ def _moments(chunks: Iterator[Tensor]) -> tuple[Tensor, Tensor]:
 
     first = next(chunks)
     dtype = first.dtype
-    acc = _accumulator_dtype(first.device)
+    acc = wide_dtype(first.device)
     high = first.to(acc)
     mu = high.mean(0)
     m2 = ((high - mu) ** 2).sum(0)
@@ -209,7 +213,8 @@ def _factor_chunks(
     """`FactorCov.sample`'s draws, `_DRAW_CHUNK` at a time, with its random numbers.
 
     `sample` draws one standard normal per draw and factor column, `_DRAW_CHUNK` rows
-    at a time (the rank can be large), so this draws the same rows in the same calls.
+    at a time (the rank can be large), so this draws the same rows in the same calls. The
+    projections keep the dtype autocast gives them; `sample` casts its into the factor's.
     """
 
     for a in range(0, n_samples, _DRAW_CHUNK):
@@ -275,12 +280,6 @@ def _check_event_size(lik: Likelihood, event_size: int | None, /) -> None:
 
     if event_size == 1 and isinstance(lik, Categorical):
         raise CapabilityError(_ONE_CLASS_MESSAGE)
-
-
-def _class_axis(lik: Categorical, mu: Tensor, what: str, /) -> int:
-    """The class axis of logits `mu` [N, ...], off the batch axis, with K >= 2."""
-
-    return cast(int, _check_classes(lik, mu, what))
 
 
 def _classes_last(t: Tensor, cd: int, n: int, k: int, /) -> Tensor:
@@ -426,7 +425,7 @@ class Probit:
             )
 
         mu = cast(Tensor, out.mean)
-        cd = _class_axis(lik, mu, "Probit")
+        cd = cast(int, _check_classes(lik, mu, "Probit"))
 
         # Classes last, the other event axes flattened into P positions: [N, P, K].
         n, k = mu.shape[0], mu.shape[cd]
@@ -451,19 +450,10 @@ class Probit:
     def _difference_variance(out: OutputGaussian, mu: Tensor, cd: int) -> Tensor:
         """Var(f_1 - f_2) for two classes on axis `cd`, shaped [N, P]."""
 
-        n = mu.shape[0]
+        diff = _over_classes(out.cov, cd, lambda t, ax: t.select(ax, 0) - t.select(ax, 1))
 
-        if isinstance(out.cov, SampleCov):
-            draws = out.cov.draws
-            diff = SampleCov(draws.select(cd + 1, 0) - draws.select(cd + 1, 1))
-
-            return diff.diagonal().reshape(n, -1)
-
-        if isinstance(out.cov, FactorCov):
-            factor = out.cov.factor
-            diff = FactorCov(factor.select(cd, 0) - factor.select(cd, 1))
-
-            return diff.diagonal().reshape(n, -1)
+        if diff is not None:
+            return diff.diagonal().reshape(mu.shape[0], -1)
 
         # Sigma_11 + Sigma_22 - 2 Sigma_12 = 2 tr(Sigma) - 1^T Sigma 1.
         _, _, total, diag = _per_position(out, mu, cd)
@@ -475,22 +465,32 @@ class Probit:
         """Var(f_k - mean_j f_j), shaped [N, P, K] like the centred logits."""
 
         n, k = mu.shape[0], mu.shape[cd]
+        centred = _over_classes(out.cov, cd, lambda t, ax: t - t.mean(ax, keepdim=True))
 
-        if isinstance(out.cov, SampleCov):
-            draws = out.cov.draws
-            centred = SampleCov(draws - draws.mean(cd + 1, keepdim=True))
-
-            return _classes_last(centred.diagonal(), cd, n, k)
-
-        if isinstance(out.cov, FactorCov):
-            factor = out.cov.factor  # [N, *event, R]: the class axis is cd here too
-            centred = FactorCov(factor - factor.mean(cd, keepdim=True))
-
+        if centred is not None:
             return _classes_last(centred.diagonal(), cd, n, k)
 
         _, row, total, diag = _per_position(out, mu, cd)
 
         return diag - 2 / k * row + total.unsqueeze(-1) / k**2
+
+
+def _over_classes(
+    cov: OutputCov, cd: int, fn: Callable[[Tensor, int], Tensor], /
+) -> SampleCov | FactorCov | None:
+    """`fn` applied to the draws of a `SampleCov` or the factor of a `FactorCov`.
+
+    `fn(t, axis)` gets the class axis of `t`: `cd` of the outputs, one later in the draws.
+    Any other covariance gives None.
+    """
+
+    if isinstance(cov, SampleCov):
+        return SampleCov(fn(cov.draws, cd + 1))
+
+    if isinstance(cov, FactorCov):
+        return FactorCov(fn(cov.factor, cd))  # [N, *event, R]: the class axis is cd here too
+
+    return None
 
 
 def _nonnegative(var: Tensor) -> Tensor:
@@ -622,7 +622,7 @@ class Bridge:
             )
 
         mu = cast(Tensor, out.mean)
-        cd = _class_axis(lik, mu, "Bridge")
+        cd = cast(int, _check_classes(lik, mu, "Bridge"))
         k = mu.shape[cd]
 
         # The moments in float64 (float32 on MPS): float32 sums overflow, and v' cancels.
@@ -764,18 +764,21 @@ class MC:
         # A fresh generator on the outputs' device, so any generator works.
         gen = spawn_generator(generator, device=mu.device)
 
-        # A `HasSampleAverage` likelihood takes all draws at once: build them once.
-        if isinstance(lik, HasSampleAverage):
-            noise = out.cov.sample(self.n_samples, generator=gen)
-            f = mu.unsqueeze(0) + noise.reshape(self.n_samples, *mu.shape)
-            del noise
+        def draws(size: int) -> Iterator[Tensor]:
+            """The outputs at the draws, [k, N, ...].
 
-            return lik.average(f)
+            A `HasSampleAverage` likelihood takes all of them (`size` is n) from one `sample`
+            call; the others `_DRAW_CHUNK` at a time.
+            """
 
-        noise = _noise_chunks(out.cov, self.n_samples, mu.shape, gen)
+            if isinstance(lik, HasSampleAverage):
+                noise = iter([out.cov.sample(self.n_samples, generator=gen)])
+            else:
+                noise = _noise_chunks(out.cov, self.n_samples, mu.shape, gen)
 
-        # At most `_DRAW_CHUNK` draws of the outputs exist at a time.
-        return _average_chunks(lik, (mu.unsqueeze(0) + c for c in noise))
+            return (mu.unsqueeze(0) + c.reshape(len(c), *mu.shape) for c in noise)
+
+        return _average_draws(lik, draws, self.n_samples)
 
 
 @pytree
@@ -827,9 +830,8 @@ class Exact:
 
         mu = cast(Tensor, out.mean)
         var = out.cov.diagonal().reshape(mu.shape)
-        d = Normal(mu, torch.sqrt(var + _noise(lik, mu) ** 2))
 
-        return Independent(d, lik.event_dims) if lik.event_dims > 0 else d
+        return _gaussian(lik, mu, var)
 
 
 @pytree
@@ -1087,23 +1089,13 @@ class Linearized:
         if isinstance(posterior, FunctionPosterior):
             # One call to `at` gives both moments.
             out = posterior.at(inputs)
-            _check_classes(posterior.likelihood, cast(Tensor, out.mean))
-
-            if not link.supports(posterior.likelihood, cast(Tensor, out.mean)):
-                raise CapabilityError(
-                    f"{type(link).__name__} does not support {type(posterior.likelihood).__name__}"
-                )
+            _check_link(link, posterior.likelihood, cast(Tensor, out.mean))
 
             return link(posterior.likelihood, out, generator=generator)
 
-        mu = cast(Tensor, mean_outputs(posterior, inputs))
-        _check_classes(posterior.likelihood, mu)
-
         # A forward pass only: an unsupported link fails before the Jacobian work.
-        if not link.supports(posterior.likelihood, mu):
-            raise CapabilityError(
-                f"{type(link).__name__} does not support {type(posterior.likelihood).__name__}"
-            )
+        mu = cast(Tensor, mean_outputs(posterior, inputs))
+        _check_link(link, posterior.likelihood, mu)
 
         # The event size of these outputs, which may differ from the probe's (`select`).
         me = self._resolve(posterior, math.prod(mu.shape[1:]), warn=False)
@@ -1118,6 +1110,15 @@ class Linearized:
 
         # The default link follows `n_samples`, which the selected event size can change.
         return cast(LinkApprox, me.link)(posterior.likelihood, out, generator=generator)
+
+
+def _check_link(link: LinkApprox, lik: Likelihood, mu: Tensor, /) -> None:
+    """Refuse `mu` [N, ...] without a class axis for a `Categorical`, or an unsupported link."""
+
+    _check_classes(lik, mu)
+
+    if not link.supports(lik, mu):
+        raise CapabilityError(f"{type(link).__name__} does not support {type(lik).__name__}")
 
 
 def _check_samples(n_samples: int, link: LinkApprox | None, /) -> None:
@@ -1248,21 +1249,15 @@ class WeightSamples:
         first = forward(0)
         _check_classes(lik, first)
 
-        # A `HasSampleAverage` likelihood takes all draws at once: stack them once.
-        if isinstance(lik, HasSampleAverage):
-            f = torch.stack([first, *(forward(i) for i in range(1, self.n_samples))])
+        def outputs(size: int) -> Iterator[Tensor]:
+            """The outputs at the draws, [k, N, ...], `size` forward passes at a time."""
 
-            return lik.average(f)
-
-        def chunks() -> Iterator[Tensor]:
-            """The outputs at the draws, [k, N, ...], `_DRAW_CHUNK` forward passes at a time."""
-
-            for a in range(0, self.n_samples, _DRAW_CHUNK):
-                b = min(a + _DRAW_CHUNK, self.n_samples)
+            for a in range(0, self.n_samples, size):
+                b = min(a + size, self.n_samples)
 
                 yield torch.stack([first if i == 0 else forward(i) for i in range(a, b)])
 
-        return _average_chunks(lik, chunks())
+        return _average_draws(lik, outputs, self.n_samples)
 
 
 @pytree

@@ -26,16 +26,11 @@ from laplacekit.core import (
     pytree,
     sample,
     spawn_generator,
+    stat_dtype,
     static,
 )
 
 __all__ = ["NoisyCategorical", "NoisyHead"]
-
-
-def _compute_dtype(f: Tensor) -> torch.dtype:
-    """The outputs' dtype, at least float32: half precision computes in float32."""
-
-    return torch.promote_types(f.dtype, torch.float32)
 
 
 def _sigma(log_var: Tensor) -> Tensor:
@@ -404,7 +399,7 @@ class NoisyCategorical:
         r"""$\mu$ and $\sigma$ in the compute dtype, each with the class axis last."""
 
         mean, log_var = self._split(f)
-        dtype = _compute_dtype(mean)
+        dtype = stat_dtype(mean.dtype)
         mean = mean.to(dtype).movedim(self.class_dim, -1)
         log_var = log_var.to(dtype).movedim(self.class_dim, -1)
 

@@ -1053,14 +1053,15 @@ class LaplacePosterior(Generic[_Op, _Pr, _L_co]):  # noqa: UP046
                 went down, the message points to `snapshot()`.
         """
 
-        module = self.model.module
-        live = dict(module.named_parameters()) if module is not None else {}
+        counters = self._counters()
 
         for name, version in self.versions.items():
-            if name in self.mean and self.mean[name]._version < version:
+            now = counters[name]
+
+            if name in self.mean and cast(int, now) < version:
                 raise RuntimeError(
                     f"posterior parameter {name!r} is another tensor than at the fit (version "
-                    f"{version}, now {self.mean[name]._version}; counters only go up): the "
+                    f"{version}, now {now}; counters only go up): the "
                     "mean was replaced by a copy, for example by `lk.load` into a template "
                     "whose mean views the module's parameters. Build the posterior from "
                     "`posterior.snapshot()` before replacing its mean (for `lk.load`, load into "
@@ -1068,13 +1069,12 @@ class LaplacePosterior(Generic[_Op, _Pr, _L_co]):  # noqa: UP046
                 )
 
             if name in self.mean:
-                now, what = self.mean[name]._version, "posterior parameter"
+                what = "posterior parameter"
                 why = (
                     "the mean moved (it shares memory with the module's parameter, or was "
                     "edited in place)"
                 )
             else:
-                now = live[name]._version if name in live else None
                 what, why = "fixed parameter", "the curvature used its old value"
 
             if now != version:
@@ -1284,9 +1284,7 @@ class LaplacePosterior(Generic[_Op, _Pr, _L_co]):  # noqa: UP046
                 does).
         """
 
-        zero = self.curvature.scaled(torch.zeros_like(self.n_data))
-
-        return self.precision().logdet() - self.prior.add_precision_to(zero).logdet()
+        return self.precision().logdet() - self._prior_operator().logdet()
 
     def prior_scatter(self) -> Tensor:
         r"""The prior scatter $(\mu - \mu_0)^\top \Lambda_0 (\mu - \mu_0)$.
@@ -1305,16 +1303,21 @@ class LaplacePosterior(Generic[_Op, _Pr, _L_co]):  # noqa: UP046
 
         mu0 = self.prior.location(self.mean)
         delta = self._vec({k: self.mean[k] - mu0[k] for k in self.mean})
-        zero = self.curvature.scaled(torch.zeros_like(self.n_data))
-        p0_delta = self.prior.add_precision_to(zero).mv(delta)
+        p0_delta = self._prior_operator().mv(delta)
 
-        return sum(
-            (
-                (d * p).sum()
-                for d, p in zip(self._leaves(delta), self._leaves(p0_delta), strict=True)
-            ),
-            torch.zeros_like(self.n_data),
-        )
+        return self._dot(delta, p0_delta, torch.zeros_like(self.n_data))
+
+    def _prior_operator(self) -> _Op:
+        """The prior precision operator: the prior added to the curvature scaled by zero."""
+
+        return self.prior.add_precision_to(self.curvature.scaled(torch.zeros_like(self.n_data)))
+
+    def _dot(self, a: Any, b: Any, start: Tensor | int = 0) -> Tensor:
+        """`start` plus the dot product of two operator vectors, leaf by leaf."""
+
+        pairs = zip(self._leaves(a), self._leaves(b), strict=True)
+
+        return cast(Tensor, sum(((x * y).sum() for x, y in pairs), start))
 
     # as a prior for the next update
 
@@ -1330,11 +1333,7 @@ class LaplacePosterior(Generic[_Op, _Pr, _L_co]):  # noqa: UP046
 
         delta = self._vec({k: params[k] - self.mean[k] for k in self.mean})
         prec = self.precision()
-        prec_delta = prec.mv(delta)
-        quad = sum(
-            (d * p).sum()
-            for d, p in zip(self._leaves(delta), self._leaves(prec_delta), strict=True)
-        )
+        quad = self._dot(delta, prec.mv(delta))
         dim = sum(d.numel() for d in self._leaves(delta))
 
         return 0.5 * prec.logdet() - 0.5 * dim * math.log(2 * math.pi) - 0.5 * quad
