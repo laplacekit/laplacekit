@@ -904,3 +904,27 @@ def check_coords(coords: Tensor, event: int, what: str, /) -> None:
             f"{what} got coordinate {int(coords[i])} for point {i}, outside [0, E) with "
             f"E={event} output entries per example; coordinates index the flattened outputs"
         )
+
+
+def picked_coords(picked: Picked, event: int, device: torch.device, what: str, /) -> Tensor:
+    """One output coordinate per point: the given ones after checking them, else floor(u E)."""
+
+    if picked.coords is not None:
+        check_coords(picked.coords, event, what)
+
+        return picked.coords.to(device)
+
+    return (picked.u * event).floor().long().clamp(max=event - 1).to(device)
+
+
+def pick_points(
+    points: Points, params: Params, ctx: FitContext, then: Callable[[Picked], Pass[R]], /
+) -> Pass[R]:
+    """Run `points.pick`, and raise `TypeError` when it returns `Done` instead of a pass."""
+
+    out = points.pick(params, ctx, then)
+
+    if isinstance(out, Done):
+        raise TypeError(f"{points!r}.pick must hand its points to the next step")
+
+    return out

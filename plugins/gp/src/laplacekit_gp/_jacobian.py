@@ -14,6 +14,7 @@ from torch.func import jvp, vjp, vmap
 
 from laplacekit.core import (
     Capabilities,
+    FitContext,
     Inputs,
     ModelFn,
     Params,
@@ -23,7 +24,15 @@ from laplacekit.core import (
 )
 from laplacekit.function_space import is_shared, jacobian
 
-__all__ = ["JVP_CHUNK", "VJP_CHUNK_ENTRIES", "choose_via", "features", "rows"]
+__all__ = [
+    "JVP_CHUNK",
+    "VJP_CHUNK_ENTRIES",
+    "choose_via",
+    "features",
+    "outputs",
+    "refuse_mapping",
+    "rows",
+]
 
 JVP_CHUNK = 64
 """The number of basis columns that `features` pushes through one vmapped `jvp`."""
@@ -31,6 +40,26 @@ JVP_CHUNK = 64
 VJP_CHUNK_ENTRIES = 2**24
 """The most Jacobian entries (inputs times E times P) in one block of `features` with
 `strategy="reverse-mode"`. The E P rows of a single input always go in one block."""
+
+
+def refuse_mapping(ctx: FitContext, what: str, /) -> None:
+    """Raise `StructureError` when the likelihood is a mapping: the model must return one tensor."""
+
+    if isinstance(ctx.likelihood, Mapping):
+        raise StructureError(
+            f"{what} needs a model returning one tensor, but the likelihood is a mapping"
+        )
+
+
+def outputs(model: ModelFn, params: Params, inputs: Inputs, what: str, /) -> Tensor:
+    """The model's outputs, or `StructureError` when they are not one tensor."""
+
+    f = model(params, inputs)
+
+    if not isinstance(f, Tensor):
+        raise StructureError(f"{what} needs a model returning one tensor, got {type(f).__name__}")
+
+    return f
 
 
 def choose_via(caps: Capabilities, /) -> Strategy:

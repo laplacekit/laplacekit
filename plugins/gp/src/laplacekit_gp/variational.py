@@ -50,7 +50,8 @@ from laplacekit.core import (
     tree_map,
 )
 from laplacekit.function_space import cov_rows, rows_of
-from laplacekit_gp._jacobian import rows
+from laplacekit_gp._gram import nonnegative
+from laplacekit_gp._jacobian import outputs, refuse_mapping, rows
 from laplacekit_gp._versions import check_versions
 from laplacekit_gp.points import (
     Drawn,
@@ -58,6 +59,8 @@ from laplacekit_gp.points import (
     Picked,
     Points,
     check_coords,
+    pick_points,
+    picked_coords,
     point_count,
 )
 
@@ -74,15 +77,6 @@ __all__ = [
 _Coords = Literal["predicted", "random"]
 
 _WORK = torch.float64
-
-
-def _outputs(model: ModelFn, params: Params, inputs: Inputs, what: str) -> Tensor:
-    f = model(params, inputs)
-
-    if not isinstance(f, Tensor):
-        raise StructureError(f"{what} needs a model returning one tensor, got {type(f).__name__}")
-
-    return f
 
 
 def _check_budgets(m: int | None, event: int | None, n_params: int) -> None:
@@ -213,7 +207,7 @@ class VariationalGP(Generic[_L_co]):  # noqa: UP046
         self, inputs: Inputs, inducing: tuple[Tensor, Tensor, Tensor, Tensor]
     ) -> OutputGaussian:
         inputs = as_pytree(inputs)  # a `BatchEncoding` as a dict, so `vmap` sees its tensors
-        f = _outputs(self.model, self.mean, inputs, "VariationalGP.at")
+        f = outputs(self.model, self.mean, inputs, "VariationalGP.at")
         n, event = f.shape[0], tuple(f.shape[1:])
         e = math.prod(event)
 
@@ -369,10 +363,8 @@ class Count:
 
         if batch.weights is None:
             seen = torch.tensor(float(batch.size), dtype=stat.weight.dtype)
-        elif bool((batch.weights < 0).any()):
-            raise ValueError("Batch.weights must be non-negative")
         else:
-            seen = batch.weights.sum()
+            seen = nonnegative(batch.weights).sum()
 
         return lk.replace(stat, weight=stat.weight + seen.to(stat.weight))
 
@@ -476,10 +468,7 @@ class VaLLA:
             TypeError: `points.pick` returns `Done` instead of handing its points on.
         """
 
-        if isinstance(ctx.likelihood, Mapping):
-            raise StructureError(
-                "VaLLA needs a model returning one tensor, but the likelihood is a mapping"
-            )
+        refuse_mapping(ctx, "VaLLA")
 
         n_params = sum(v.numel() for v in params.values())
         event = ctx.caps.event_size
@@ -514,29 +503,19 @@ class VaLLA:
 
             return chain(Count(), then=done)
 
-        out = self.points.pick(params, ctx, init)
-
-        if isinstance(out, Done):
-            raise TypeError(f"{self.points!r}.pick must hand its points to the next step")
-
-        return out
+        return pick_points(self.points, params, ctx, init)
 
     def _coords(self, params: Params, ctx: FitContext, picked: Picked, n_params: int) -> Tensor:
         """One flattened output coordinate per point, `[M]` int64, after checking the budgets."""
 
-        f = _outputs(ctx.model, params, as_pytree(picked.inputs), "VaLLA")
+        f = outputs(ctx.model, params, as_pytree(picked.inputs), "VaLLA")
         m, e = f.shape[0], math.prod(f.shape[1:])
         _check_budgets(m, e, n_params)
 
-        if picked.coords is not None:
-            check_coords(picked.coords, e, repr(self))
-
-            return picked.coords.to(f.device)
-
-        if self.coords == "predicted":
+        if picked.coords is None and self.coords == "predicted":
             return f.reshape(m, e).argmax(-1)
 
-        return (picked.u * e).floor().long().clamp(max=e - 1).to(f.device)
+        return picked_coords(picked, e, f.device, repr(self))
 
 
 # --- the objective and the fit --------------------------------------------------------

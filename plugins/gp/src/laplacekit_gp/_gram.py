@@ -22,8 +22,35 @@ from laplacekit.core import (
     static,
 )
 from laplacekit_gp._jacobian import features
+from laplacekit_gp.points import Drawn, Points
 
-__all__ = ["GramStat", "ProjectedGram", "check_event"]
+__all__ = ["GramStat", "ProjectedGram", "check_event", "gram_requirements", "nonnegative"]
+
+
+def nonnegative(weights: Tensor, /) -> Tensor:
+    """Return `weights`, or raise `ValueError` when one is negative."""
+
+    if bool((weights < 0).any()):
+        raise ValueError("Batch.weights must be non-negative")
+
+    return weights
+
+
+def gram_requirements(points: Points, strategy: Strategy | None, /) -> Requirements:
+    """What picking `points` and then `ProjectedGram` need, for a strategy known or not."""
+
+    # The picked rows need vjp and vmap, the Gram pass the output Hessian (and jvp when it
+    # pushes forward). A pick pass from the data ignores weights.
+    picks = not isinstance(points, Drawn)
+
+    return Requirements(
+        vjp=True,
+        jvp=strategy == "forward-mode",
+        vmap=True,
+        needs_output_hessian=True,
+        additive_stat=not picks,
+        weights=not picks,
+    )
 
 
 def check_event(ctx: FitContext, what: str, /) -> None:
@@ -131,10 +158,8 @@ class ProjectedGram:
 
         if batch.weights is None:
             w = torch.ones(n, dtype=dtype, device=phi.device)
-        elif bool((batch.weights < 0).any()):
-            raise ValueError("Batch.weights must be non-negative")
         else:
-            w = batch.weights.to(dtype)
+            w = nonnegative(batch.weights).to(dtype)
 
         # H applied to Φ's r columns: r `mv` calls under one vmap, none per output entry.
         cols = phi.to(f.dtype).reshape(n, *f.shape[1:], -1)

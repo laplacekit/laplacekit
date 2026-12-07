@@ -43,12 +43,12 @@ from laplacekit.core import (
     static,
     tree_map,
 )
-from laplacekit_gp._gram import GramStat, ProjectedGram, check_event
-from laplacekit_gp._jacobian import choose_via, rows
+from laplacekit_gp._gram import GramStat, ProjectedGram, check_event, gram_requirements
+from laplacekit_gp._jacobian import choose_via, outputs, refuse_mapping, rows
 from laplacekit_gp._lanczos import lanczos, pinv_root
 from laplacekit_gp._versions import check_versions
 from laplacekit_gp.kernels import Kernel
-from laplacekit_gp.points import Drawn, Picked, Points, point_count
+from laplacekit_gp.points import Picked, Points, pick_points, point_count
 
 Op = TypeVar("Op", bound="Operator[Any]", infer_variance=True)
 L = TypeVar("L", bound="Likelihood", infer_variance=True)
@@ -752,21 +752,6 @@ class FSPPosterior(Generic[_L_co]):  # noqa: UP046
 # --- the method and the front door ----------------------------------------------------------
 
 
-def _requirements(context: Points, strategy: Strategy) -> Requirements:
-    # The context Jacobian needs vjp and vmap, the Gram pass the output Hessian (and jvp
-    # when it pushes forward). A pick pass from the data ignores weights.
-    picks = not isinstance(context, Drawn)
-
-    return Requirements(
-        vjp=True,
-        jvp=strategy == "forward-mode",
-        vmap=True,
-        needs_output_hessian=True,
-        additive_stat=not picks,
-        weights=not picks,
-    )
-
-
 def _check_budget(n_c: int, event: int, n_params: int) -> None:
     entries = n_c * event * n_params
 
@@ -795,13 +780,10 @@ class _FSP:
 
     @property
     def requires(self) -> Requirements:
-        return _requirements(self.context, self.strategy)
+        return gram_requirements(self.context, self.strategy)
 
     def plan(self, params: Params, ctx: FitContext, /) -> Pass[FSPPosterior]:
-        if isinstance(ctx.likelihood, Mapping):
-            raise StructureError(
-                "fsp_laplace needs a model returning one tensor, but the likelihood is a mapping"
-            )
+        refuse_mapping(ctx, "fsp_laplace")
 
         n_params = sum(v.numel() for v in params.values())
         n_c, event = point_count(self.context), ctx.caps.event_size
@@ -811,12 +793,10 @@ class _FSP:
 
         check_event(ctx, "fsp_laplace")
 
-        out = self.context.pick(params, ctx, lambda picked: self._basis(params, ctx, picked))
+        def basis(picked: Picked) -> Pass[FSPPosterior]:
+            return self._basis(params, ctx, picked)
 
-        if isinstance(out, Done):
-            raise TypeError(f"{self.context!r}.pick must hand its points to the next step")
-
-        return out
+        return pick_points(self.context, params, ctx, basis)
 
     def _basis(self, params: Params, ctx: FitContext, picked: Picked) -> Pass[FSPPosterior]:
         """Form J(C) and the basis U_M, then plan the pass that sums the GGN projected onto U_M."""
@@ -830,13 +810,7 @@ class _FSP:
                 f"{type(inputs).__name__ if not isinstance(inputs, Tensor) else 'a 0-dim tensor'}"
             )
 
-        f = ctx.model(params, inputs)
-
-        if not isinstance(f, Tensor):
-            raise StructureError(
-                f"fsp_laplace needs a model returning one tensor, got {type(f).__name__}"
-            )
-
+        f = outputs(ctx.model, params, inputs, "fsp_laplace")
         n_c, event = f.shape[0], math.prod(f.shape[1:])
         _check_budget(n_c, event, sum(v.numel() for v in params.values()))
 
@@ -978,7 +952,7 @@ def fsp_laplace(
 
     # The likelihood needs don't depend on the mode. (`lk.core.probe`: importing the name
     # `probe` reads as the submodule to import-linter.)
-    check_likelihood(_requirements(context, "reverse-mode"), likelihood, "fsp_laplace")
+    check_likelihood(gram_requirements(context, "reverse-mode"), likelihood, "fsp_laplace")
 
     first = next(iter(src(gen)), None)
 
