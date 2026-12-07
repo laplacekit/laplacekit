@@ -72,6 +72,7 @@ from laplacekit.core.model import ModelFn
 from laplacekit.core.ops import Operator
 from laplacekit.core.posteriors import LaplacePosterior, Prior, _outside_level, param_versions
 from laplacekit.core.subsets import _SELECTED_SUFFIX
+from laplacekit.core.tuning import detach_leaves
 from laplacekit.core.types import (
     Batch,
     Capabilities,
@@ -233,7 +234,7 @@ class _Recorder:
         out = self.model(params, inputs)
 
         if self.output is None and self._at_fit(params, inputs):
-            self.output = tree_map(_detach, out)
+            self.output = detach_leaves(out)
 
         return out
 
@@ -242,10 +243,6 @@ class _Recorder:
             return False
 
         return all(_fingerprint(v) == self.params[k] for k, v in params.items())
-
-
-def _detach(t: Any) -> Any:
-    return t.detach() if isinstance(t, Tensor) else t
 
 
 def _promote(t: Any) -> Any:
