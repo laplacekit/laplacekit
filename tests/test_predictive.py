@@ -2445,6 +2445,30 @@ def test_mc_link_chunked_matches_unchunked(kind: str, which: str) -> None:
         torch.testing.assert_close(d.probs, torch.sigmoid(f).mean(0))
 
 
+def test_mc_link_keeps_the_autocast_dtype_of_factor_draws() -> None:
+    """Under autocast, a float32 factor's draws stream in the lowered dtype: a bfloat16 mean
+    plus bfloat16 draws stays bfloat16, as the projections come out of the einsum."""
+
+    lik = lk.replace(Gaussian(), sigma=torch.tensor(0.3))
+    g = torch.Generator().manual_seed(0)
+    mu = torch.randn(N, 2, generator=g).to(torch.bfloat16)
+    fac = torch.randn(N, 2, 4, generator=g)
+    out = core.OutputGaussian(mu, core.FactorCov(fac))
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        d = MC(n_samples=5)(lik, out, generator=torch.Generator().manual_seed(3))
+
+        # By hand: the same normals (MC spawns its generator from the given one), projected
+        # under the same autocast.
+        gen = core.spawn_generator(torch.Generator().manual_seed(3))
+        z = torch.randn(5, 4, generator=gen)
+        f = mu + torch.einsum("...r,sr->s...", fac, z)
+
+    assert f.dtype == torch.bfloat16
+    assert d.mean.dtype == torch.bfloat16
+    torch.testing.assert_close(d.mean, f.mean(0))
+
+
 class _Largest(torch.utils._python_dispatch.TorchDispatchMode):
     """The largest tensor any op makes, in entries."""
 

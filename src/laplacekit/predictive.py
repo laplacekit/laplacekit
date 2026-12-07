@@ -182,13 +182,13 @@ def _moments(chunks: Iterator[Tensor]) -> tuple[Tensor, Tensor]:
 
 
 def _noise_chunks(
-    cov: OutputCov, n_samples: int, shape: torch.Size, gen: torch.Generator, size: int
+    cov: OutputCov, n_samples: int, shape: torch.Size, gen: torch.Generator
 ) -> Iterator[Tensor]:
-    """The draws of `cov.sample(n_samples, generator=gen)`, `size` at a time.
+    """The draws of `cov.sample(n_samples, generator=gen)`, `_DRAW_CHUNK` at a time.
 
-    A `SampleCov` gathers its stored draws chunk by chunk and a `FactorCov` samples one
-    chunk at a time, with the random numbers of one `sample` call. Other covariances,
-    subclasses of these two included, draw all at once and are split.
+    A `SampleCov` gathers its stored draws chunk by chunk and a `FactorCov` multiplies its
+    factor into one chunk of normals at a time, with the random numbers of their `sample`.
+    Other covariances, subclasses of these two included, draw all at once and are split.
     """
 
     # Exact types: a subclass may override `sample`, so it draws through its own.
@@ -197,17 +197,36 @@ def _noise_chunks(
         idx = torch.randperm(cov.draws.shape[0], generator=gen, device=gen.device)[:n_samples]
         idx = idx.to(cov.draws.device)
 
-        return (cov.draws[i].reshape(len(i), *shape) for i in idx.split(size))
+        return (cov.draws[i].reshape(len(i), *shape) for i in idx.split(_DRAW_CHUNK))
 
     if type(cov) is FactorCov:
-        # In chunks of at most `_DRAW_CHUNK`, `sample` draws the normals of one call.
-        sizes = [min(size, n_samples - a) for a in range(0, n_samples, size)]
-
-        return (cov.sample(k, generator=gen).reshape(k, *shape) for k in sizes)
+        return _factor_chunks(cov.factor, n_samples, shape, gen)
 
     noise = cov.sample(n_samples, generator=gen)
 
-    return iter(noise.reshape(n_samples, *shape).split(size))
+    return iter(noise.reshape(n_samples, *shape).split(_DRAW_CHUNK))
+
+
+def _factor_chunks(
+    fac: Tensor, n_samples: int, shape: torch.Size, gen: torch.Generator
+) -> Iterator[Tensor]:
+    """`FactorCov.sample`'s draws, `_DRAW_CHUNK` at a time, with its random numbers.
+
+    `sample` draws one standard normal per draw and factor column, `_DRAW_CHUNK` rows
+    at a time (the rank can be large), so this draws the same rows in the same calls. The
+    projections keep the dtype autocast gives them; `sample` casts its into the factor's.
+    """
+
+    for a in range(0, n_samples, _DRAW_CHUNK):
+        k = min(_DRAW_CHUNK, n_samples - a)
+        z = torch.randn(k, fac.shape[-1], generator=gen, dtype=fac.dtype, device=gen.device)
+
+        draw = torch.einsum("...r,sr->s...", fac, z.to(fac.device)).reshape(k, *shape)
+
+        # Free the normals before yielding, so they don't live into the next chunk.
+        del z
+
+        yield draw
 
 
 def _check_distribution(lik: Likelihood, what: str) -> None:
@@ -746,11 +765,18 @@ class MC:
         gen = spawn_generator(generator, device=mu.device)
 
         def draws(size: int) -> Iterator[Tensor]:
-            """The outputs at the draws, [k, N, ...], `size` at a time."""
+            """The outputs at the draws, [k, N, ...].
 
-            noise = _noise_chunks(out.cov, self.n_samples, mu.shape, gen, size)
+            A `HasSampleAverage` likelihood takes all of them (`size` is n) from one `sample`
+            call; the others `_DRAW_CHUNK` at a time.
+            """
 
-            return (mu.unsqueeze(0) + c for c in noise)
+            if isinstance(lik, HasSampleAverage):
+                noise = iter([out.cov.sample(self.n_samples, generator=gen)])
+            else:
+                noise = _noise_chunks(out.cov, self.n_samples, mu.shape, gen)
+
+            return (mu.unsqueeze(0) + c.reshape(len(c), *mu.shape) for c in noise)
 
         return _average_draws(lik, draws, self.n_samples)
 
