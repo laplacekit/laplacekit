@@ -76,9 +76,9 @@ Quarto comes from the `quarto-cli` package in the docs group; no system install.
 
 - **Import boundary.** Built-ins and plugins import only `laplacekit.core` (the
   package) or `laplacekit`, never `laplacekit.core.<submodule>`; import-linter
-  enforces it. Only `core/_pytree.py` may touch `torch.utils._pytree`. Only the
-  Curvlinops adapter may import `curvlinops` (and read its private attributes,
-  pinned to `curvlinops-for-pytorch==3.0.1`, with a guard test). Only
+  enforces it. Only `core/_pytree.py` may touch `torch.utils._pytree`. Only
+  `src/laplacekit/_hessiankit.py` may import `hessiankit` (a ruff ban
+  enforces it), and it uses no private `hessiankit._*` names. Only
   `core/_functorch.py` reads torch's private functorch state
   (`torch._C._functorch`, and `torch._C._DisableFuncTorch`, which
   `core/_seed.py` uses through it to draw a seed under `vmap`), each read with a

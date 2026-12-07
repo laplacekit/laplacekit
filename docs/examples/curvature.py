@@ -84,6 +84,8 @@ for _ in range(50):
         nn.functional.cross_entropy(model(xb), yb).backward()
         opt.step()
 
+model.eval()
+
 with torch.no_grad():
     acc = (model(x_test).argmax(-1) == y_test).float().mean()
 
@@ -191,7 +193,13 @@ fit(
 # The isotropic prior lives in the same eigenbasis, so the layer's precision is $(Q_B \otimes Q_A) \big( N \mathrm{diag}(\beta \otimes \alpha) + \lambda I \big) (Q_B \otimes Q_A)^\top$.
 # Its log-determinant, inverse and square root then only touch the eigenvalues.
 # **laplacekit** stores each layer this way, as a `KronEigenbasis`, and never forms the full block.
-# The factors come from `curvlinops`.
+# The factors come from `hessiankit`.
+#
+# `lk.KFAC` has two more options for layers that see several positions per example, such as the pixels of a convolution.
+# By default, KFAC treats each position like an example.
+# With `form="reduce"`, it first sums the gradients over the positions and averages the inputs, which suits a model that pools them into one prediction per example.
+# With `input_positions="support"`, $A$ keeps only the positions that the output's gradients reach, e.g., the last token when a head runs on every token but only the last one is read.
+# We keep the defaults here.
 
 # %%
 fit("KFAC", hessian_approx=lk.KFAC(), subset=lk.subsets.all)

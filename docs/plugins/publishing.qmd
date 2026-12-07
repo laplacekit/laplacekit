@@ -31,7 +31,7 @@ Then a class that misses a protocol method is marked in red for everyone who ope
 [Protocols in one page](protocols.py) shows what it catches.
 
 Pin the wrapped library as tightly as the plugin needs.
-**laplacekit** itself pins `curvlinops-for-pytorch==3.0.1`, since its KFAC adapter reads private attributes of that version.
+**laplacekit** itself asks for `hessiankit>=0.1,<0.2`: it uses only the public API, so any 0.1 release works.
 
 ## The metadata
 

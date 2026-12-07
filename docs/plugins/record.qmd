@@ -49,7 +49,7 @@ A plugin that fails to import is listed with the error.
 ## `lk.health()`
 
 `lk.health()` checks the install.
-It runs the core's checks first (the torch version, the `curvlinops` pin, a probe of a small model, float64), then, for each plugin, a `supports` check and the plugin's own `health()`.
+It runs the core's checks first (the torch version, the `hessiankit` version, a probe of a small model, float64), then, for each plugin, a `supports` check and the plugin's own `health()`.
 
 `health` takes no arguments and returns a tuple of `lk.HealthCheck`.
 Each check has a name, a status and a short detail:
