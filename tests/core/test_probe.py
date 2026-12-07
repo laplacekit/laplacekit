@@ -390,10 +390,125 @@ def test_hooked_rows_hold_for_one_example() -> None:
     assert caps.hooked == frozenset({"seq", "flat", "head"})
     assert caps.hooked_rows == {"flat": 8, "head": 1}
 
-    # One example: nothing to compare against, so the rows stand as seen.
+    # One example: rows per example and a fixed dim 0 look the same, so only the layers
+    # with one row keep an entry.
     one = probe(ModelFn.from_module(SeqFirst()), Gauss(), _batch((1, 8, 3)))
 
-    assert one.hooked_rows == {"seq": 8, "flat": 8, "head": 1}
+    assert one.hooked_rows == {"head": 1}
+
+
+class _FixedDim0(nn.Module):
+    """Layers whose dim 0 is 2 for any number of examples: `[2, N, 3]` and `[T=2, N, 3]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sides = nn.Linear(3, 4)
+        self.seq = nn.Linear(3, 4)
+        self.head = nn.Linear(4, 2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        sides = self.sides(torch.stack([x[:, 0], x[:, 1]])).sum(0)
+        seq = self.seq(x.transpose(0, 1)).mean(0)
+
+        return self.head(torch.tanh(sides + seq))
+
+
+def test_hooked_rows_skip_a_dim_0_fixed_at_the_probes_examples() -> None:
+    """On the probe's two examples, a dim 0 fixed at 2 looks like one row per example. The
+    forward on one example shows it doesn't scale with the examples: no entry."""
+
+    caps = probe(ModelFn.from_module(_FixedDim0()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked == frozenset({"sides", "seq", "head"})
+    assert caps.hooked_rows == {"head": 1}
+    assert "hooked_rows" not in caps.failures
+
+
+class _Shapes(nn.Module):
+    """Wraps a model and records the shape of each plain (not functorch-wrapped) input."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+        self.shapes: list[tuple[int, ...]] = []
+
+    def forward(self, x: Tensor) -> Tensor:
+        if not torch._C._functorch.is_functorch_wrapped_tensor(x):
+            self.shapes.append(tuple(x.shape))
+
+        return self.inner(x)
+
+
+@pytest.mark.parametrize(
+    "inner, shape",
+    [
+        (lambda: nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2)), (4, 3)),
+        (
+            lambda: nn.Sequential(
+                nn.Conv2d(3, 2, 3), nn.Tanh(), nn.Flatten(), nn.Linear(2 * 4 * 4, 2)
+            ),
+            (4, 3, 6, 6),
+        ),
+    ],
+    ids=["mlp", "cnn"],
+)
+def test_plain_models_get_no_forward_on_one_example(inner: Any, shape: tuple[int, ...]) -> None:
+    m = _Shapes(inner())
+    caps = probe(ModelFn.from_module(m), Gauss(), _batch(shape))
+
+    assert set(caps.hooked_rows.values()) == {1}
+    assert m.shapes and all(s[0] == 2 for s in m.shapes)
+
+    # The check itself does run where it matters.
+    fixed = _Shapes(_FixedDim0())
+    probe(ModelFn.from_module(fixed), Gauss(), _batch((4, 2, 3)))
+
+    assert (1, 2, 3) in fixed.shapes
+
+
+def test_hooked_rows_keep_what_a_failing_check_saw() -> None:
+    """The forward on one example fails after `sides` ran: `sides` is checked (no entry,
+    its dim 0 is fixed), `seq` was not reached (no entry), and the failure is recorded."""
+
+    class Fails(_FixedDim0):
+        def forward(self, x: Tensor) -> Tensor:
+            sides = self.sides(torch.stack([x[:, 0], x[:, 1]])).sum(0)
+
+            if x.shape[0] == 1:
+                raise RuntimeError("one example")
+
+            seq = self.seq(x.transpose(0, 1)).mean(0)
+
+            return self.head(torch.tanh(sides + seq))
+
+    class Pairs(nn.Module):
+        """`first` sees both sides as `[2N, 3]` (2 rows per example), then `[N, T=1, 4]`."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.first = nn.Linear(3, 4)
+            self.late = nn.Linear(4, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            n = x.shape[0]
+            h = self.first(torch.cat([x[:, 0], x[:, 1]]))
+            h = (h[:n] - h[n:])[:, None]
+
+            if n == 1:
+                raise RuntimeError("one example")
+
+            return self.late(h)[:, 0]
+
+    caps = probe(ModelFn.from_module(Fails()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked_rows == {"head": 1}
+    assert caps.failures["hooked_rows"] == "RuntimeError: one example"
+
+    # What the check saw before the failure stands: `first` keeps its 2 rows per example.
+    caps = probe(ModelFn.from_module(Pairs()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked_rows == {"first": 2}
+    assert caps.failures["hooked_rows"] == "RuntimeError: one example"
 
 
 def test_hooked_rows_unknown_without_one_tensor() -> None:

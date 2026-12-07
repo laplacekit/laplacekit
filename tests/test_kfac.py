@@ -1397,6 +1397,21 @@ class _SeqFirst(nn.Module):
         return self.head(torch.tanh(self.enc(x.transpose(0, 1))).mean(0))
 
 
+class _Siamese(nn.Module):
+    """Both sides of `[N, 2, D]` through one `enc` call stacked on a new dim 0, `[2, N, D]`;
+    logits `[N, 2]`. `enc`'s dim 0 is 2 for any number of examples."""
+
+    def __init__(self, d: int = 4) -> None:
+        super().__init__()
+        self.enc = nn.Linear(d, d)
+        self.head = nn.Linear(d, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        r = self.head(torch.tanh(self.enc(torch.stack([x[:, 0], x[:, 1]])))).squeeze(-1)
+
+        return torch.stack([r[0], r[1]], -1)
+
+
 def _ctx_of(model: nn.Module, x: Tensor, y: Tensor) -> tuple[FitContext, dict[str, Tensor]]:
     fn = ModelFn.from_module(model)
     params = {k: v.detach() for k, v in model.named_parameters()}
@@ -1412,18 +1427,25 @@ def _ctx_of(model: nn.Module, x: Tensor, y: Tensor) -> tuple[FitContext, dict[st
         # T = 8 is a multiple of N = 4: the layer must not be taken as 2 rows per example.
         (_SeqFirst, (4, 8, 4), r"'enc' doesn't see"),
         (_SeqFirst, (5, 8, 4), r"'enc' doesn't see"),
+        # T = 2: on the probe's two examples, one row each.
+        (_SeqFirst, (4, 2, 4), r"'enc' doesn't see"),
+        (_SeqFirst, (4, 3, 4), r"'enc' doesn't see"),
+        (_Siamese, (4, 2, 4), r"'enc' doesn't see"),
     ],
-    ids=["shared", "seq-first-multiple", "seq-first"],
+    ids=["shared", "seq-first-multiple", "seq-first", "seq-first-2", "seq-first-3", "siamese"],
 )
 def test_layers_hessiankit_refuses_are_refused_at_init(model, x, match):
     torch.manual_seed(0)
     m = model().double().eval()
     xs = torch.randn(*x, dtype=torch.float64)
-    ys = torch.randint(0, 3, (x[0],))
+    ys = torch.randint(0, 2, (x[0],))  # labels every model here can take
     ctx, params = _ctx_of(m, xs, ys)
 
+    head = {"head.weight": params["head.weight"]}
+
     assert not KFAC.supports(lk.Categorical(), ctx.caps, params)
-    assert KFAC.supports(lk.Categorical(), ctx.caps, {"head.weight": params["head.weight"]})
+    # The siamese head sees `[2, N, D]` too.
+    assert KFAC.supports(lk.Categorical(), ctx.caps, head) is (model is not _Siamese)
 
     with pytest.raises(lk.CapabilityError, match=match):
         KFAC().init(params, ctx)
@@ -1460,6 +1482,80 @@ def test_default_fits_a_sequence_first_encoder_without_kfac_on_it(n):
 
     with pytest.raises(lk.CapabilityError, match=r"'enc.linear1' doesn't see"):
         lk.laplace(m, [(x, y)], lk.Categorical(), subset=linears, hessian_approx=KFAC())
+
+
+def test_a_failed_rows_check_is_named_in_the_refusal():
+    """The probe's forward on one example fails before `enc`: KFAC says so."""
+
+    class Fails(_SeqFirst):
+        def forward(self, x: Tensor) -> Tensor:
+            if x.shape[0] == 1 and not torch.is_grad_enabled():
+                raise RuntimeError("needs two examples")
+
+            return super().forward(x)
+
+    torch.manual_seed(0)
+    m = Fails().double().eval()
+    xs, ys = torch.randn(4, 2, 4, dtype=torch.float64), torch.randint(0, 3, (4,))
+    ctx, params = _ctx_of(m, xs, ys)
+
+    assert ctx.caps.failures["hooked_rows"] == "RuntimeError: needs two examples"
+
+    with pytest.raises(lk.CapabilityError, match=r"'enc' has no rows .*needs two examples"):
+        KFAC().init(params, ctx)
+
+
+class _BigSeqFirst(nn.Module):
+    """A 70 x 70 Linear (above `DENSE_MAX_PARAMS`) on `[T, N, 70]`, a head on the mean."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(70, 70)
+        self.head = nn.Linear(70, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.enc(x.transpose(0, 1))).mean(0))
+
+
+@pytest.mark.parametrize(
+    "model, t, sizes",
+    [(lambda: _Siamese(70), 2, (4, 6)), (_BigSeqFirst, 2, (3, 3)), (_BigSeqFirst, 3, (2, 4))],
+    ids=["siamese", "seq-first-2", "seq-first-3"],
+)
+def test_default_fits_a_layer_with_dim_0_fixed_without_kfac_on_it(model, t, sizes):
+    """`enc` sees a dim 0 of 2 (or 3) for any number of examples. On the probe's two
+    examples a dim 0 of 2 looks like one row per example; the default must not pick KFAC
+    for it, which would fail at the first batch of another size. Its block is the exact
+    GGN diagonal, checked against one built from the Jacobian."""
+
+    torch.manual_seed(0)
+    m = model().double().eval()
+    x = torch.randn(sum(sizes), t, 70, dtype=torch.float64)
+    c = 2 if isinstance(m, _Siamese) else 3
+    y = torch.randint(0, c, (sum(sizes),))
+    data = [(x[: sizes[0]], y[: sizes[0]]), (x[sizes[0] :], y[sizes[0] :])]
+    post = lk.laplace(m, data, lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+
+    assert isinstance(post.curvature.blocks["enc"], core.Diag)
+
+    params = {k: v.detach() for k, v in m.named_parameters()}
+    names = ("enc.weight", "enc.bias")
+
+    def f(*enc: Tensor) -> Tensor:
+        return torch.func.functional_call(m, {**params, **dict(zip(names, enc, strict=True))}, (x,))
+
+    jac = torch.func.jacrev(f, argnums=(0, 1))(*(params[n] for n in names))
+    j = torch.cat([g.flatten(2) for g in jac], dim=2)  # [N, C, P]
+    p = torch.softmax(f(*(params[n] for n in names)), -1)
+    h = torch.diag_embed(p) - p[:, :, None] * p[:, None, :]
+    want = torch.einsum("ncp,ncd,ndp->p", j, h, j) / x.shape[0]
+
+    torch.testing.assert_close(post.curvature.blocks["enc"].diag, want, rtol=1e-9, atol=1e-12)
+
+    enc = lk.subsets.named("enc.*")
+
+    with pytest.raises(lk.CapabilityError, match=r"'enc' doesn't see"):
+        lk.laplace(m, data, lk.Categorical(), subset=enc, hessian_approx=KFAC())
 
 
 def test_default_fits_a_shared_layer_without_kfac_on_it():

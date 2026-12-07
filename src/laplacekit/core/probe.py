@@ -310,8 +310,9 @@ def probe(
     through the likelihood's `log_prob` when the batch has targets, else through the sum
     of the outputs. The double VJP must also agree with the plain one, which catches a
     backward that silently returns zeros when differentiated. The order pass runs once
-    under `no_grad`. When a layer sees several rows per example there, one more forward
-    under `no_grad` on the first example checks that the number holds.
+    under `no_grad`. When a layer sees several rows per example there, or a Linear sees 3
+    or more dims, one more forward under `no_grad` on the first example checks that its
+    rows scale with the examples. A plain MLP or CNN skips it.
 
     With a module, a connectivity pass records which parameters the outputs depend on
     (`connected`). It runs one forward with gradients on detached views of every module
@@ -507,8 +508,13 @@ def _order_pass(
         failures["event_size"] = _failure(e)
         found.event_size = found.output_positions = None
 
-    if module is not None and n > 1 and any(k > 1 for k in found.rows.values()):
-        found.rows = _rows_on_one(model, module, params, inputs, found.rows)
+    if n == 1:
+        found.rows = {name: k for name, k in found.rows.items() if k == 1}
+
+    unsure = _unsure_rows(found)
+
+    if module is not None and n > 1 and unsure:
+        found.rows = _rows_on_one(model, module, params, inputs, found.rows, unsure, failures)
 
     return found
 
@@ -528,22 +534,45 @@ def _rows(inputs: Mapping[str, int], f: PyTree) -> dict[str, int]:
     return {name: r // n for name, r in inputs.items() if r > 0 and r % n == 0}
 
 
+def _unsure_rows(found: _Forward) -> set[str]:
+    """Layers whose rows per example may not scale with the examples.
+
+    A layer with several rows per example, and a Linear on 3 or more dims: on the probe's
+    two examples, a dim 0 fixed at 2 (`[2, N, D]`, both sides of a pair stacked on a new
+    dim) looks like one row per example. A Linear on `[N, D]` and a Conv2d on
+    `[N, C, H, W]` are taken as they are.
+    """
+
+    return {
+        name
+        for name, k in found.rows.items()
+        if k > 1 or (issubclass(found.fired[name], nn.Linear) and found.ndim.get(name, 0) >= 3)
+    }
+
+
 def _rows_on_one(
-    model: ModelFn, module: nn.Module, params: Params, inputs: PyTree, rows: Mapping[str, int]
+    model: ModelFn,
+    module: nn.Module,
+    params: Params,
+    inputs: PyTree,
+    rows: Mapping[str, int],
+    unsure: set[str],
+    failures: dict[str, str],
 ) -> dict[str, int]:
-    """`rows` without the layers that see another number of rows for one example.
+    """`rows` without the `unsure` layers that see another number of rows for one example.
 
     A layer on `[T, N, D]` (sequence first) sees `T / N` rows per example when `N`
-    divides `T`, which changes with `N`. One forward under `no_grad` on the first example
-    keeps only the layers whose rows don't. A failing forward keeps none with several.
+    divides `T`, and a layer on `[2, N, D]` sees one; both change with `N`. One forward
+    under `no_grad` on the first example keeps only the layers whose rows don't. When
+    that forward fails, the layers it reached before the failure are still checked, the
+    others are dropped, and the failure goes into `failures["hooked_rows"]`.
     """
 
     seen: dict[str, int] = {}
     handles: list[RemovableHandle] = []
-    several = {name for name, k in rows.items() if k > 1}
 
     for name, mod in module.named_modules():
-        if name not in several:
+        if name not in unsure:
             continue
 
         def hook(
@@ -562,13 +591,13 @@ def _rows_on_one(
     try:
         with torch.no_grad():
             model(params, tree_map(partial(_first, n=1), inputs))
-    except Exception:  # noqa: BLE001
-        seen.clear()
+    except Exception as e:  # noqa: BLE001
+        failures["hooked_rows"] = _failure(e)
     finally:
         for h in handles:
             h.remove()
 
-    return {name: k for name, k in rows.items() if k == 1 or seen.get(name) == k}
+    return {name: k for name, k in rows.items() if name not in unsure or seen.get(name) == k}
 
 
 def _output_positions(lik: LikelihoodTree, f: PyTree) -> int | None:

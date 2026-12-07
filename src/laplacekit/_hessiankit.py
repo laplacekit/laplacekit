@@ -60,10 +60,18 @@ def layer_refusal(block: str, caps: Capabilities, *, rows: bool) -> str | None:
 
     k = caps.hooked_rows.get(block)
 
+    if k is None and "hooked_rows" in caps.failures:
+        return (
+            f"layer {block!r} has no rows per example from the probe: either it doesn't see "
+            "the examples on dim 0 of its input, or the probe's forward on one example "
+            f"failed before reaching it ({caps.failures['hooked_rows']})"
+        )
+
     if k is None:
         return (
             f"layer {block!r} doesn't see the examples on dim 0 of its input, a fixed number "
-            "of rows each (a layer on [T, N, D], sequence first, say)"
+            "of rows each (a layer on [T, N, D], sequence first, or on [2, N, D], the sides "
+            "of a pair stacked on a new dim 0, say)"
         )
 
     if k != 1 and not rows:
