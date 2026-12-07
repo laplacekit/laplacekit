@@ -1413,7 +1413,11 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
     its weight in the subset and no tied or unreached tensor. Both paths give the same
     numbers. A weight also used outside its layer's call is caught only during the fit,
     and raises `CapabilityError`. Put the model in eval mode first: hessiankit warns
-    about a module in training mode. `"mc"` never uses hessiankit.
+    about a module in training mode, with a `UserWarning`
+    (`hessiankit.HessiankitWarning`). To silence it, use
+    `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
+    `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after
+    `import hessiankit`. `"mc"` never uses hessiankit.
 
     Args:
         fisher: Which Fisher, `"exact"`, `"mc"` or `"empirical"`.

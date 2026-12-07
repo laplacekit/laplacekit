@@ -356,7 +356,11 @@ class KFAC:
     Each batch costs one forward and one backward pass per output factor: the number of
     classes (or outputs) with `"exact"`, `mc_samples` with `"mc"`, one with
     `"empirical"`. A masked likelihood adds a forward without gradients. Put the model in
-    eval mode first: hessiankit warns about a module in training mode.
+    eval mode first: hessiankit warns about a module in training mode, with a
+    `UserWarning` (`hessiankit.HessiankitWarning`). To silence it, use
+    `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
+    `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after
+    `import hessiankit`.
 
     Args:
         fisher: `"exact"` uses the exact output Hessian, `"mc"` sampled targets,
@@ -563,12 +567,16 @@ class KFAC:
                 likelihood that masks by its targets, or hessiankit can't handle a layer
                 (a parameter used outside its layer's call, say), or a layer sees another
                 number of rows per example than the probe found, or several with weights.
-            ValueError: A `Bernoulli` target lies outside $[0, 1]$ with `"empirical"`.
+            ValueError: A weight is negative, or a `Bernoulli` target lies outside
+                $[0, 1]$ with `"empirical"`.
             StructureError: A per-output $\sigma$ doesn't fit the outputs' event shape, the
                 weights don't fit the batch, or a mask doesn't fit a layer's positions.
         """
 
         empirical = self.fisher == "empirical"
+
+        if batch.weights is not None and bool((batch.weights < 0).any()):
+            raise ValueError("Batch.weights must be non-negative")
 
         if empirical and batch.targets is None:
             raise CapabilityError("KFAC(fisher='empirical') needs targets, but the batch has none")

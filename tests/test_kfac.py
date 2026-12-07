@@ -104,6 +104,20 @@ def test_monoid_law():
     assert comb.weight == joint.weight == N_BATCHES * BATCH
 
 
+@pytest.mark.parametrize("fisher", ["exact", "mc"])
+def test_negative_weights_raise_value_error(fisher):
+    """As in the other methods: a negative weight is a bad value, not a bad shape."""
+
+    _, ctx, params, x, y = make("cat")
+    w = torch.ones(BATCH, dtype=torch.float64)
+    w[3] = -1
+
+    with pytest.raises(ValueError, match="non-negative") as err:
+        fold(KFAC(fisher=fisher), params, ctx, [Batch(x[:BATCH], y[:BATCH], w)])
+
+    assert not isinstance(err.value, core.StructureError)
+
+
 def test_mc_follows_the_generator():
     _, ctx, params, x, y = make("cat")
     method = KFAC(fisher="mc")
