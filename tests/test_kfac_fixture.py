@@ -125,8 +125,9 @@ FISHERS = {
 CASES = [f"{m}-{f}" for m in MODELS for f in FISHERS if (m, f) != ("mlp_gauss_late", "empirical")]
 
 
-def run_case(case_id: str) -> dict[str, Tensor]:
-    """Fit one case by hand with `lk.KFAC`: its statistic's sums and the eigenvalues.
+def run_case(case_id: str, method: lk.KFAC | None = None) -> dict[str, Tensor]:
+    """Fit one case by hand with `lk.KFAC` (or `method`): its statistic's sums and the
+    eigenvalues.
 
     Keys: `a.<block>` and `g.<block>` (the factor sums), `weight` (the example count) and
     `eig.<block>` (the finalized eigenvalues).
@@ -134,7 +135,7 @@ def run_case(case_id: str) -> dict[str, Tensor]:
 
     model_id, fisher = case_id.split("-")
     model, lik, x, y = _setup(model_id)
-    method = FISHERS[fisher]
+    method = FISHERS[fisher] if method is None else method
 
     params = {k: v.detach() for k, v in model.named_parameters()}
     fn = ModelFn.from_module(model)
@@ -236,3 +237,20 @@ def test_setup_leaves_the_global_rng_alone():
     posterior_setup()
 
     assert torch.equal(torch.random.get_rng_state(), state)
+
+
+@pytest.mark.parametrize("case", ["seq_cat-exact", "cnn_cat-mc1", "mlp_cat-empirical"])
+def test_defaults_equal_fixture(case, frozen):
+    """The defaults `form="expand"` and `input_positions="all"`, given explicitly, keep the
+    frozen numbers, on layers with several positions too."""
+
+    fisher = case.split("-")[1]
+    base = FISHERS[fisher]
+    method = lk.KFAC(base.fisher, base.mc_samples, form="expand", input_positions="all")
+
+    assert method == base
+
+    got = run_case(case, method)
+
+    for k, want in frozen[case].items():
+        torch.testing.assert_close(got[k], want, rtol=1e-6, atol=1e-9, msg=f"{case}: {k}")

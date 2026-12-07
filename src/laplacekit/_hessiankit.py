@@ -6,9 +6,10 @@ become laplacekit's: a model it can't handle is a `CapabilityError`, factors or 
 that don't fit the outputs are a `StructureError`.
 """
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, cast
+from typing import ClassVar, Literal, cast
 
 import hessiankit as hk
 import torch
@@ -83,6 +84,49 @@ class _Rows:
         return t.reshape(n, -1, *t.shape[2:])
 
 
+@dataclass(frozen=True)
+class _Coherence:
+    """How much each layer's output gradients agree across an example's positions.
+
+    The state is `(summed, squares)`: `sum_n w_n sum_e ||sum_t d_nte||^2` and
+    `sum_n w_n sum_e sum_t ||d_nte||^2`, the traces of the reduce and expand forms' `G`.
+    Their ratio is near 0 when the gradients cancel over the positions.
+    """
+
+    requires: ClassVar[hk.Requirements] = hk.Requirements()
+
+    def init(self, layer: hk.Layer, /) -> tuple[Tensor, Tensor]:
+        zero = torch.zeros((), dtype=layer.dtype, device=layer.device)
+
+        return zero, zero
+
+    def update(self, state: tuple[Tensor, Tensor], c: hk.Capture, /) -> tuple[Tensor, Tensor]:
+        d = c.d.detach()
+        summed = (c.weight * d.sum(1).square().sum(-1)).sum()
+        squares = (c.weight * d.square().sum((1, 2))).sum()
+
+        return state[0] + summed, state[1] + squares
+
+    def merge(self, a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], /) -> tuple[Tensor, Tensor]:
+        return a[0] + b[0], a[1] + b[1]
+
+
+def _warn_cancelled(what: str, coherence: Mapping[str, tuple[Tensor, Tensor]]) -> None:
+    """Warn, as `hk.kfac(form="reduce")` does, for each layer whose gradients cancel."""
+
+    for name, (summed, squares) in coherence.items():
+        if squares <= 0 or summed / squares >= hk.REDUCE_CANCEL_RATIO:
+            continue
+
+        warnings.warn(
+            f"{what}: the output gradients of layer {name!r} cancel over its positions, so "
+            f"the reduce form's G is close to zero (their coherence is below "
+            f'{hk.REDUCE_CANCEL_RATIO}). Use form="expand" for this model',
+            hk.HessiankitWarning,
+            stacklevel=4,
+        )
+
+
 def run(
     ctx: FitContext,
     params: Params,
@@ -94,6 +138,7 @@ def run(
     diagonal: bool = False,
     kfac: Literal["expand", "reduce"] | None = None,
     output_mask: tuple[Tensor, tuple[int, ...]] | None = None,
+    a_positions: Literal["all", "support"] = "all",
 ) -> hk.Result:
     """Run `hk.compute` on one batch for the layers `blocks`, at `params`.
 
@@ -108,10 +153,14 @@ def run(
         blocks: Module paths of the layers.
         what: The method's name, put first in error messages.
         diagonal: Compute the exact GGN diagonal.
-        kfac: Compute the Kronecker factors in this form, as Curvlinops 3.0.1 does: every
-            position in `A`, one `G` for a grouped convolution. With `"expand"` (and no
-            diagonal), a Linear or Conv2d layer may see k rows per example on dim 0.
+        kfac: Compute the Kronecker factors in this form, with one `G` for a grouped
+            convolution, as Curvlinops 3.0.1 does. With `"expand"` (and no diagonal), a
+            Linear or Conv2d layer may see k rows per example on dim 0. With `"reduce"`,
+            a layer whose output gradients cancel over its positions gets a
+            `HessiankitWarning`, as from `hk.kfac(form="reduce")`.
         output_mask: The output mask with size 1 on each event axis, and the event axes.
+        a_positions: The positions in `A` and `T_n`: every one (`"all"`, as Curvlinops
+            3.0.1), or those the output gradients reach (`"support"`). For `kfac` only.
 
     Returns:
         hessiankit's result: per layer, sums over the batch and the total weight.
@@ -119,7 +168,8 @@ def run(
     Raises:
         CapabilityError: hessiankit can't handle a layer: it has no rule, runs other than
             once, isn't reached by the outputs, or its parameter is used outside its call;
-            or a layer sees several rows per example, and the batch has weights or a mask.
+            or a layer sees several rows per example, and the batch has weights or a mask
+            or `kfac` is `"reduce"`.
         StructureError: The factors, weights or mask don't fit the outputs or the layers.
     """
 
@@ -154,6 +204,11 @@ def run(
         }
         rules = {**hk.DEFAULT_RULES, **own_rules}
 
+    extra: dict[str, hk.Reduction] = {}
+
+    if kfac == "reduce":
+        extra["coherence"] = _Coherence()
+
     first = next(iter(own.values()))
     graph = torch.is_grad_enabled() and any(p.requires_grad for p in own.values())
     mask, axes = (None, None) if output_mask is None else output_mask
@@ -168,7 +223,7 @@ def run(
             call=call,
             diagonal=diagonal,
             kfac=kfac,
-            a_positions="all" if kfac is not None else None,
+            a_positions=a_positions if kfac is not None else None,
             conv_groups="average" if kfac is not None else None,
             weights=batch.weights,
             output_mask=mask,
@@ -176,11 +231,15 @@ def run(
             dtype=stat_dtype(first.dtype),
             rules=rules,
             create_graph=graph,
+            reductions=extra,
         )
     except (hk.UnsupportedLayerError, hk.CaptureError) as e:
         raise CapabilityError(f"{what}: {e}") from e
     except hk.FactorError as e:
         raise StructureError(f"{what}: {e}") from e
+
+    if "coherence" in res.extra:
+        _warn_cancelled(what, res.extra["coherence"])
 
     if not rows:
         return res

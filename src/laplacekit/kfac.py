@@ -4,9 +4,9 @@ hessiankit computes the Kronecker factors of each Linear and Conv2d layer per ba
 hooks on the layers and the gradients from autograd. They are per-batch sums, which add
 across batches. `finalize` returns a `KronEigenbasis` per block.
 
-The factors are those of Curvlinops 3.0.1 (KFAC-expand, every position in the input
-factor, one gradient factor for a grouped convolution), so the numbers are those of
-laplacekit 1.4.
+By default the factors are those of Curvlinops 3.0.1 (KFAC-expand, every position in the
+input factor, one gradient factor for a grouped convolution), so the numbers are those of
+laplacekit 1.4. `form` and `input_positions` choose otherwise.
 """
 
 import math
@@ -29,6 +29,7 @@ from laplacekit.core import (
     Params,
     Requirements,
     StructureError,
+    added_static,
     check_likelihood,
     position_mask,
     pytree,
@@ -41,6 +42,9 @@ from laplacekit.core import (
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian, _can_mask
 
 __all__ = ["KFAC", "Fisher", "KronStat"]
+
+_FORMS = ("expand", "reduce")
+_POSITIONS = ("all", "support")
 
 Fisher = TypeAliasType("Fisher", Literal["exact", "mc", "empirical"])
 r"""Which output Hessian $H_n$ a GGN method uses. `"exact"`: the likelihood's closed form
@@ -279,6 +283,32 @@ class KFAC:
     such as an auxiliary head that runs but isn't returned, and a parameter also used
     outside its layer's call.
 
+    `form` decides what KFAC does with a layer that sees several positions per example
+    (tokens, pixels). `"expand"`, the default, treats each position like an example, as
+    above. Keep it when the output has a prediction per position (a language model, a
+    segmentation network), or for layers whose positions mix, such as attention. Pick
+    `"reduce"` when the positions are pooled into one prediction per example (a CNN
+    classifier with global average pooling, a transformer classifier on its mean token):
+    it sums the $d_{n,t,c}$ over the positions before taking outer products and takes the
+    mean input $\bar{x}_n = \frac{1}{T_n} \sum_t x_{n,t}$,
+
+    $$A = \frac{1}{W} \sum_n w_n \bar{x}_n \bar{x}_n^\top, \qquad
+    G = \frac{1}{W} \sum_n w_n \sum_c \Big(\sum_t d_{n,t,c}\Big)
+    \Big(\sum_t d_{n,t,c}\Big)^\top.$$
+
+    A layer whose output gradients cancel over its positions gets a $G$ close to zero with
+    `"reduce"`, and a `HessiankitWarning` says so. Layers with one position per example get
+    the same factors with either form. `"reduce"` refuses a layer that sees several rows
+    per example on dim 0 (both sides of a pair in one call, say), since it can't tell
+    which rows to sum.
+
+    `input_positions` decides which positions go into $A$ and $T_n$. `"all"`, the
+    default, takes every one. Pick `"support"` when a layer runs on every position but the
+    output reads only some of them, such as a head run on every token of which only the
+    last is read: then $A$ holds only the positions the output's gradients reach, the last
+    token's. An example none of whose positions they reach keeps all of them. $G$ is the
+    same either way.
+
     Each batch costs one forward and one backward pass per output factor: the number of
     classes (or outputs) with `"exact"`, `mc_samples` with `"mc"`, one with
     `"empirical"`. A masked likelihood adds a forward without gradients. Put the model in
@@ -289,14 +319,21 @@ class KFAC:
             seeded from the batch's generator, and `"empirical"` the batch's own targets.
         mc_samples: Sampled targets per example for `fisher="mc"`, at least 1 (1 when
             `None`). Refused with another `fisher`.
+        form: `"expand"` treats each position of a layer like an example; `"reduce"` sums
+            over the positions first, for outputs pooled over them.
+        input_positions: `"all"` puts every position in $A$; `"support"` only those the
+            output's gradients reach.
 
     Raises:
-        ValueError: `fisher` is not `"exact"`, `"mc"` or `"empirical"`, or `mc_samples`
-            comes without `fisher="mc"` or is below 1.
+        ValueError: `fisher` is not `"exact"`, `"mc"` or `"empirical"`, `mc_samples`
+            comes without `fisher="mc"` or is below 1, `form` is not `"expand"` or
+            `"reduce"`, or `input_positions` is not `"all"` or `"support"`.
     """
 
     fisher: Fisher = static(default="exact")
     mc_samples: int | None = static(default=None)
+    form: Literal["expand", "reduce"] = added_static(default="expand")
+    input_positions: Literal["all", "support"] = added_static(default="all")
 
     def __post_init__(self) -> None:
         if self.fisher not in ("exact", "mc", "empirical"):
@@ -309,6 +346,14 @@ class KFAC:
 
         if self.mc_samples is not None and self.mc_samples < 1:
             raise ValueError(f"KFAC needs mc_samples >= 1, got {self.mc_samples}")
+
+        if isinstance(self.form, bool) or self.form not in _FORMS:
+            raise ValueError(f'KFAC takes form="expand" or "reduce", got {self.form!r}')
+
+        if isinstance(self.input_positions, bool) or self.input_positions not in _POSITIONS:
+            raise ValueError(
+                f'KFAC takes input_positions="all" or "support", got {self.input_positions!r}'
+            )
 
     @staticmethod
     def supports(
@@ -456,7 +501,8 @@ class KFAC:
         Raises:
             CapabilityError: The batch has no targets with `"empirical"` or with a
                 likelihood that masks by its targets, or hessiankit can't handle a layer
-                (a parameter used outside its layer's call, say).
+                (a parameter used outside its layer's call, or with `form="reduce"`, a
+                layer that sees several rows per example, say).
             ValueError: A `Bernoulli` target lies outside $[0, 1]$ with `"empirical"`.
             StructureError: A per-output $\sigma$ doesn't fit the outputs' event shape, the
                 weights don't fit the batch, or a mask doesn't fit a layer's positions.
@@ -504,8 +550,9 @@ class KFAC:
             factors,
             blocks=blocks,
             what="KFAC",
-            kfac="expand",
+            kfac=self.form,
             output_mask=mask,
+            a_positions=self.input_positions,
         )
 
         dtype = stat.weight.dtype

@@ -1185,3 +1185,170 @@ def test_rows_per_example_refuse_weights():
 
     with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example"):
         fold(KFAC(), params, ctx, [weighted])
+
+
+def test_reduce_rows_per_example_refused():
+    """The reduce form can't group rows into examples, so a layer that sees both sides of
+    a pair as rows of one batch is refused, by name."""
+
+    _, ctx, params, x, y = _pairs(stacked=True)
+
+    with pytest.raises(lk.CapabilityError, match=r"KFAC: .*net\.0"):
+        fold(KFAC(form="reduce"), params, ctx, [Batch(x, y)])
+
+
+# --- form and input_positions -----------------------------------------------------------
+
+
+class _Tokens(nn.Module):
+    """Tokens `[N, T, 3]` through a per-token Linear `enc`, then a Linear `head`.
+
+    `"mean"`: the head on the mean over tokens, logits `[N, 3]`. `"last"`: the head on
+    every token, the last token's logits read, `[N, 3]`. `"diff"`: the head on the first
+    token minus the second, so `enc`'s output gradients cancel over the two.
+    """
+
+    def __init__(self, pool: str) -> None:
+        super().__init__()
+        self.pool = pool
+        self.enc = nn.Linear(3, 5)
+        self.head = nn.Linear(5, 3)
+
+    def forward(self, x: Tensor, shift: Tensor | None = None) -> Tensor:
+        z = self.enc(x)
+
+        if shift is not None:
+            z = z + shift
+
+        h = torch.tanh(z)
+
+        if self.pool == "mean":
+            return self.head(h.mean(1))
+
+        if self.pool == "last":
+            return self.head(h)[:, -1]
+
+        return self.head(z[:, 0] - z[:, 1])
+
+
+def _tokens(pool: str, n: int = 6, t: int = 4):
+    torch.manual_seed(0)
+    model = _Tokens(pool).double().eval()
+    x = torch.randn(n, t, 3, dtype=torch.float64)
+    y = torch.randint(0, 3, (n,))
+    fn = ModelFn.from_module(model)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    caps = probe(fn, lk.Categorical(), Batch(x[:2], y[:2]))
+    ctx = FitContext(fn, lk.Categorical(), Layout.by_module(params), caps)
+
+    return model, ctx, params, x, y
+
+
+def _with_one(x: Tensor) -> Tensor:
+    return torch.cat([x, torch.ones(*x.shape[:-1], 1, dtype=x.dtype)], dim=-1)
+
+
+def test_reduce_matches_dense_reference():
+    """Mean-pooled tokens: reduce sums `enc`'s output gradients over the tokens and takes
+    the mean input. Then, with `K_n` the Jacobian of example n's logits in a shift added
+    to `enc`'s output at every token, `G = sum_n K_n^T H_n K_n`, and `A = sum_n xbar xbar^T`.
+    """
+
+    model, ctx, params, x, y = _tokens("mean")
+    bs = [Batch(x[:3], y[:3]), Batch(x[3:], y[3:])]
+    stat = fold(KFAC(form="reduce"), params, ctx, bs)
+
+    xbar = _with_one(x).mean(1)
+    a = xbar.T @ xbar
+
+    g = torch.zeros(5, 5, dtype=torch.float64)
+    shift = torch.zeros(5, dtype=torch.float64)
+
+    for n in range(x.shape[0]):
+        xn = x[n : n + 1]
+        k = torch.func.jacrev(lambda s, xn=xn: model(xn, s)[0])(shift)
+        p = torch.softmax(model(xn)[0], -1).detach()
+        g = g + k.T @ (torch.diag(p) - torch.outer(p, p)) @ k
+
+    assert float(stat.weight) == 6.0
+    torch.testing.assert_close(stat.a["enc"], a, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(stat.g["enc"], g, rtol=1e-10, atol=1e-12)
+
+    # The head sees one position per example, where both forms agree.
+    expand = fold(KFAC(), params, ctx, bs)
+    torch.testing.assert_close(stat.a["head"], expand.a["head"], rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(stat.g["head"], expand.g["head"], rtol=1e-10, atol=1e-12)
+
+    assert not torch.allclose(stat.g["enc"], expand.g["enc"])
+
+
+def test_support_positions_last_token_head():
+    """A head run on every token, of which only the last is read: with
+    `input_positions="support"`, its `A` (and `enc`'s) is that of the last token alone."""
+
+    model, ctx, params, x, y = _tokens("last")
+    bs = [Batch(x[:3], y[:3]), Batch(x[3:], y[3:])]
+    got = fold(KFAC(input_positions="support"), params, ctx, bs)
+    every = fold(KFAC(), params, ctx, bs)
+
+    last = _with_one(x[:, -1])
+    h = _with_one(torch.tanh(model.enc(x[:, -1])).detach())
+    h_all = _with_one(torch.tanh(model.enc(x)).detach())
+
+    torch.testing.assert_close(got.a["enc"], last.T @ last, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(got.a["head"], h.T @ h, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(
+        every.a["head"], torch.einsum("nti,ntj->ij", h_all, h_all) / 4, rtol=1e-10, atol=1e-12
+    )
+
+    for b in got.g:
+        torch.testing.assert_close(got.g[b], every.g[b], rtol=1e-10, atol=1e-12)
+
+
+def test_reduce_cancel_warning_passes_through():
+    """`enc`'s output gradients at the two tokens are opposite, so reduce's G is zero."""
+
+    _, ctx, params, x, y = _tokens("diff", t=2)
+
+    with pytest.warns(UserWarning, match="enc.*cancel") as caught:
+        stat = fold(KFAC(form="reduce"), params, ctx, [Batch(x, y)])
+
+    assert {type(w.message).__name__ for w in caught} == {"HessiankitWarning"}
+    assert float(stat.g["enc"].abs().max()) < 1e-12
+
+
+def test_no_cancel_warning_with_expand_or_coherent_gradients(recwarn):
+    _, ctx, params, x, y = _tokens("diff", t=2)
+    fold(KFAC(), params, ctx, [Batch(x, y)])
+
+    _, ctx, params, x, y = _tokens("mean")
+    fold(KFAC(form="reduce"), params, ctx, [Batch(x, y)])
+
+    assert not [w for w in recwarn if "cancel" in str(w.message)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"form": "auto"}, "form"),
+        ({"form": True}, "form"),
+        ({"input_positions": "some"}, "input_positions"),
+    ],
+)
+def test_invalid_form_or_positions_raise_at_construction(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        KFAC(**kwargs)
+
+
+def test_1_4_kfac_without_the_new_fields_loads_with_defaults():
+    model = nn.Linear(2, 1)
+    buf = io.BytesIO()
+    lk.save(KFAC(form="reduce", input_positions="support"), buf)
+    buf.seek(0)
+    blob = torch.load(buf, weights_only=True)
+    blob["spec"]["fields"] = {"fisher": "exact", "mc_samples": None}
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+
+    assert lk.load(old, model) == KFAC()
