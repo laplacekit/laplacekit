@@ -35,7 +35,7 @@ def test_stat_dtype(dtype, want):
 
 def _models():
     torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 3))
+    model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 3)).eval()
     x = torch.randn(64, 3)
     y = torch.randint(0, 3, (64,))
 

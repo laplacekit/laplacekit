@@ -196,7 +196,7 @@ def test_kfac_eigh_retry_without_float64(monkeypatch) -> None:
     """
 
     monkeypatch.setattr(core_curvature, "_NO_FLOAT64", NO_FLOAT64)
-    monkeypatch.setattr(lk.curvlinops, "_eigh_or_none", lambda m: None)
+    monkeypatch.setattr(lk.kfac, "_eigh_or_none", lambda m: None)
     calls: list[tuple[str, torch.dtype]] = []
     eigh = torch.linalg.eigh
 
@@ -208,7 +208,7 @@ def test_kfac_eigh_retry_without_float64(monkeypatch) -> None:
     g = torch.Generator().manual_seed(0)
     a = torch.randn(5, 5, generator=g)
     m = a @ a.T
-    evals, evecs = lk.curvlinops._eigh(m)
+    evals, evecs = lk.kfac._eigh(m)
     want_evals, want_evecs = eigh(m.double())
 
     assert calls == [("cpu", torch.float64)]

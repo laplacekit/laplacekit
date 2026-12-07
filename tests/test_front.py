@@ -32,7 +32,7 @@ def trained(dtype: torch.dtype = torch.float32):
         nn.functional.cross_entropy(model(x), y).backward()
         opt.step()
 
-    return model, x, y
+    return model.eval(), x, y
 
 
 def loader(x, y, k: int = 3):
@@ -469,7 +469,7 @@ def wide():
         nn.Linear(2, 80), nn.Tanh(), nn.Linear(80, 60), nn.Tanh(), nn.Linear(60, 3)
     )
 
-    return model, x, y
+    return model.eval(), x, y
 
 
 def test_print_shows_the_per_block_map():
@@ -2209,7 +2209,7 @@ def test_default_fits_an_explicit_subset_with_a_disconnected_head():
 
     with pytest.warns(UserWarning, match=r"don't depend on .*aux\.weight"):
         post = lk.laplace(
-            _SegAux(),
+            _SegAux().eval(),
             [batch],
             lk.Categorical(class_dim=1),
             subset=lk.subsets.all,

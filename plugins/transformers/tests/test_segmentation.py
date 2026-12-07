@@ -1,5 +1,7 @@
 """Semantic segmentation on tiny random SegFormer and BEiT models (no downloads)."""
 
+from functools import partial
+
 import numpy as np
 import pytest
 import torch
@@ -385,19 +387,26 @@ def test_segformer_kfac_on_the_classifier():
     assert (f.var(dim=0) > 0).all()
 
 
-def test_segformer_kfac_refuses_void_pixels():
-    """Curvlinops' KFAC can't leave void pixels out, so the fit names the GGNs that can."""
+def test_segformer_kfac_with_void_pixels():
+    """A core whose KFAC masks fits with void pixels; an older one names the GGNs that can."""
 
     model = tiny_segformer()
     lik = lk.Categorical(class_dim=1, ignore_index=VOID)
     data = lk.data.from_loader(
         [raw_batch(2, 32, seed=4)], prepare=prepare_semantic_segmentation(model)
     )
+    fn = semantic_segmentation(model)
+    fit = partial(lk.laplace, fn, data, lik, hessian_approx=lk.KFAC(), hyper_tuner=None)
 
-    with pytest.raises(lk.CapabilityError, match=r'(Dense|Diag)GGN\(fisher="mc"\)'):
-        lk.laplace(
-            semantic_segmentation(model), data, lik, hessian_approx=lk.KFAC(), hyper_tuner=None
-        )
+    if not lk.KFAC.supports(lik):
+        with pytest.raises(lk.CapabilityError, match=r'(Dense|Diag)GGN\(fisher="mc"\)'):
+            fit()
+
+        return
+
+    post = fit()
+
+    assert set(post.mean) == {"decode_head.classifier.weight", "decode_head.classifier.bias"}
 
 
 def test_void_pixels_change_nothing():

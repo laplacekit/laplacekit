@@ -402,7 +402,7 @@ def test_categorical_event_axes():
 
 def _kfac_setup():
     torch.manual_seed(0)
-    module = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, C))
+    module = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, C)).eval()
     fn = ModelFn.from_module(module)
     caps = core.probe(fn, Categorical(), Batch(torch.randn(4, 3), torch.randint(0, C, (4,))))
     params = {k: v.detach() for k, v in module.named_parameters()}
@@ -411,7 +411,7 @@ def _kfac_setup():
 
 
 def test_default_skips_kfac_for_a_masked_likelihood():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
     vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
@@ -877,29 +877,6 @@ def test_ignore_index_of_a_real_class_with_mc(method, ignore):
     _same(s, r, ll, rl)
 
 
-@pytest.mark.parametrize(
-    "lik",
-    [Categorical(ignore_index=255), Categorical(mask_fn=_mask_fn)],
-    ids=["ignore_index", "mask_fn"],
-)
-def test_kfac_refuses_masks(lik):
-    from laplacekit.curvlinops import KFAC
-
-    fn, params, caps = _kfac_setup()
-
-    assert KFAC.supports(Categorical())
-    assert not KFAC.supports(lik)
-
-    with pytest.raises(CapabilityError) as info:
-        KFAC().init(params, FitContext(fn, lik, Layout.by_module(params), caps))
-
-    message = str(info.value)
-
-    assert "mask" in message
-    assert 'DenseGGN(fisher="mc")' in message and 'DiagGGN(fisher="mc")' in message
-    assert "Curvlinops 3.0.1 can't leave positions out of the input factor" in message
-
-
 @core.pytree
 class _OwnMask(Categorical):
     """A Categorical with its own input mask, no mask_fn."""
@@ -908,31 +885,59 @@ class _OwnMask(Categorical):
         return inputs["mask"]
 
 
-@pytest.mark.parametrize("lik", [_IgnoreTwo(), _OwnMask()], ids=["target_mask", "mask"])
-def test_kfac_refuses_a_subclass_that_can_mask(lik):
-    from laplacekit.curvlinops import KFAC
+@pytest.mark.parametrize(
+    "lik",
+    [Categorical(ignore_index=255), Categorical(mask_fn=_mask_fn), _IgnoreTwo(), _OwnMask()],
+    ids=["ignore_index", "mask_fn", "target_mask", "mask"],
+)
+def test_kfac_accepts_masks(lik):
+    from laplacekit.kfac import KFAC
 
     fn, params, caps = _kfac_setup()
 
-    assert not KFAC.supports(lik)
+    assert KFAC.supports(lik) and KFAC.supports(lik, caps, params)
+    KFAC().init(params, FitContext(fn, lik, Layout.by_module(params), caps))
 
-    with pytest.raises(CapabilityError) as info:
-        KFAC().init(params, FitContext(fn, lik, Layout.by_module(params), caps))
-
-    message = str(info.value)
-
-    assert "can mask" in message
-    assert 'DenseGGN(fisher="mc")' in message and 'DiagGGN(fisher="mc")' in message
-
+    # The default doesn't pick KFAC for a likelihood that can mask.
     vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
     fc = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
-    chosen = default(fc, vjp_only, likelihood=lik).by_block(["fc"])["fc"]
 
-    assert chosen == DiagGGN(fisher="mc")
+    assert default(fc, vjp_only, likelihood=lik).by_block(["fc"])["fc"] == DiagGGN(fisher="mc")
+
+
+@pytest.mark.parametrize(
+    ("lik", "void"), [(Categorical(ignore_index=255), 255), (_IgnoreTwo(), 2)], ids=["255", "2"]
+)
+@pytest.mark.parametrize("fisher", ["exact", "empirical"])
+def test_kfac_leaves_out_the_masked_examples_of_a_classifier(lik, void, fisher):
+    """One position per example: a masked example adds nothing, as if it weren't there."""
+
+    from laplacekit.kfac import KFAC
+
+    fn, params, caps = _kfac_setup()
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(6, 3, generator=g)
+    y = torch.randint(0, 2, (6,), generator=g)
+    drop = torch.tensor([True, False, False, True, False, False])
+    method = KFAC(fisher=fisher)
+
+    def stat(lik, batch):
+        ctx = FitContext(fn, lik, Layout.by_module(params), caps)
+
+        return method.update(method.init(params, ctx), params, batch, g, ctx)
+
+    got = stat(lik, Batch(x, torch.where(drop, void, y)))
+    want = stat(Categorical(), Batch(x[~drop], y[~drop]))
+
+    assert float(got.weight) == float(want.weight) == 4.0
+
+    for b in want.a:
+        torch.testing.assert_close(got.a[b], want.a[b], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(got.g[b], want.g[b], rtol=1e-6, atol=1e-6)
 
 
 def test_kfac_accepts_a_plain_categorical_with_any_class_axis():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     fn, params, caps = _kfac_setup()
 

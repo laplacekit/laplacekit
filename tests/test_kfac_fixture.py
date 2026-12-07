@@ -53,9 +53,18 @@ def _seq(class_first: bool) -> nn.Module:
 
 
 def _setup(model_id: str) -> tuple[nn.Module, Likelihood, Tensor, Tensor]:
-    """The model, likelihood, inputs and targets of one model id, all seeded."""
+    """The model, likelihood, inputs and targets of one model id, all seeded.
 
-    torch.manual_seed(0)
+    The global RNG is left as it was.
+    """
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+
+        return _draw(model_id)
+
+
+def _draw(model_id: str) -> tuple[nn.Module, Likelihood, Tensor, Tensor]:
     n = BATCH * N_BATCHES
 
     if model_id == "cnn_cat":
@@ -91,7 +100,7 @@ def _setup(model_id: str) -> tuple[nn.Module, Likelihood, Tensor, Tensor]:
     x = x.to(F64)
     y = y if not y.is_floating_point() else y.to(F64)
 
-    return model.to(F64), lik, x, y
+    return model.to(F64).eval(), lik, x, y
 
 
 MODELS = (
@@ -149,15 +158,19 @@ def run_case(case_id: str) -> dict[str, Tensor]:
 
 
 def posterior_setup() -> tuple[nn.Module, list[tuple[Tensor, Tensor]], Tensor]:
-    """The model and data of the saved posterior, and the 8 inputs its probabilities are on."""
+    """The model and data of the saved posterior, and the 8 inputs its probabilities are on.
 
-    torch.manual_seed(1)
-    model = _mlp(3).to(F64)
-    x = torch.randn(24, 3, dtype=F64)
-    y = torch.randint(0, 3, (24,))
-    data = [(x[i : i + 8], y[i : i + 8]) for i in range(0, 24, 8)]
+    The global RNG is left as it was.
+    """
 
-    return model, data, torch.randn(8, 3, dtype=F64)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        model = _mlp(3).to(F64).eval()
+        x = torch.randn(24, 3, dtype=F64)
+        y = torch.randint(0, 3, (24,))
+        data = [(x[i : i + 8], y[i : i + 8]) for i in range(0, 24, 8)]
+
+        return model, data, torch.randn(8, 3, dtype=F64)
 
 
 @pytest.fixture(scope="module")
@@ -187,3 +200,28 @@ def test_posterior_1_4_caps_load_with_the_newer_fields_empty():
     assert post.caps.module_order == ("0", "2", "4")
     assert post.caps.hooked_calls == {} and post.caps.hooked_ndim == {}
     assert post.caps.hooked_positions == {} and post.caps.output_positions is None
+
+
+@pytest.mark.parametrize("fisher", ["exact", "mc1", "empirical"])
+def test_grouped_conv_matches_fixture(fisher, frozen):
+    """A Conv2d with 2 groups gets one full G and one A over a group's inputs."""
+
+    model, _, _, _ = _setup("cnn_cat")
+
+    assert model[0].groups == 2
+
+    case = f"cnn_cat-{fisher}"
+    got = run_case(case)
+
+    assert got["a.0"].shape == (10, 10) and got["g.0"].shape == (4, 4)
+
+    for k, want in frozen[case].items():
+        torch.testing.assert_close(got[k], want, rtol=1e-6, atol=1e-9, msg=f"{case}: {k}")
+
+
+def test_setup_leaves_the_global_rng_alone():
+    state = torch.random.get_rng_state()
+    _setup("mlp_cat")
+    posterior_setup()
+
+    assert torch.equal(torch.random.get_rng_state(), state)

@@ -1421,7 +1421,7 @@ class _CkptHead(nn.Module):
 # that don't require gradients, and torch warns about it.
 @pytest.mark.filterwarnings("ignore:None of the inputs have requires_grad=True:UserWarning")
 def test_reentrant_checkpoint_leaves_connectivity_unknown_for_its_consumers() -> None:
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
     from laplacekit.subsets import last_layer
 
     m = _CkptHead()
@@ -1621,7 +1621,7 @@ def test_scoped_connectivity_pass_behind_a_reentrant_checkpoint_is_unknown() -> 
 def test_scoped_connectivity_pass_without_a_graph_is_unknown() -> None:
     """A forward under `no_grad` gives no evidence: `None`, not empty sets."""
 
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     class NoGrad(nn.Module):
         def __init__(self) -> None:
@@ -1646,7 +1646,7 @@ def test_scoped_connectivity_pass_without_a_graph_is_unknown() -> None:
 def test_connectivity_unknown_when_only_the_likelihood_has_a_graph(scoped: bool) -> None:
     """A learnable sigma gives the log-likelihood a graph; the outputs still have none."""
 
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     class NoGrad(nn.Module):
         def __init__(self) -> None:

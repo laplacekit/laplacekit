@@ -184,11 +184,11 @@ class EosPooled(nn.Module):
 
 
 def t5_pooled() -> nn.Module:
-    return EosPooled(t5(), _t5_shift)
+    return EosPooled(t5(), _t5_shift).eval()
 
 
 def bart_pooled() -> nn.Module:
-    return EosPooled(bart(), _bart_shift)
+    return EosPooled(bart(), _bart_shift).eval()
 
 
 def tokens(lengths: list[int], seed: int, targets: int | None = None) -> dict[str, Tensor]:
@@ -668,7 +668,7 @@ def pooled(plain: bool = False, own_mask: bool = True) -> nn.Module:
     for p in model.head.parameters():
         p.requires_grad_(True)
 
-    return model
+    return model.eval()
 
 
 @pytest.mark.parametrize("plain", [False, True], ids=["model-output", "tensor"])

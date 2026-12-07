@@ -56,7 +56,8 @@ from laplacekit.core import (
     static,
     tree_map,
 )
-from laplacekit.curvlinops import KFAC, Fisher
+from laplacekit.kfac import KFAC, Fisher
+from laplacekit.likelihoods import _can_mask
 
 D = TypeVar("D", infer_variance=True)
 
@@ -1788,9 +1789,11 @@ def _choose(
     names = layout.blocks[block]
     # KFAC needs the layer's weight; a bias-only block goes to the next rule. `check`
     # refuses hook methods on every block once anything is selected, so none gets KFAC then.
+    # KFAC fits masked likelihoods, but the default doesn't pick it for them yet.
     kfac = (
         not weighted
         and not caps.selected
+        and (likelihood is None or not _can_mask(likelihood))
         and KFAC.supports(likelihood, caps, names)
         and block in caps.hooked
         and f"{block}.weight" in names
@@ -1845,8 +1848,8 @@ def default(
     draw, so a single draw is very noisy; it takes 32.
 
     KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
-    or a parameter the outputs don't depend on, from `caps.connected`) or the batches carry
-    per-example weights. It is skipped on every block once
+    or a parameter the outputs don't depend on, from `caps.connected`), the likelihood can
+    mask, or the batches carry per-example weights. It is skipped on every block once
     the probe recorded index selections (`caps.selected`), since `check` then refuses hook
     methods for the whole fit. KFAC also needs the layer's weight in the block, so a
     bias-only block goes to the next method.

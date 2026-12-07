@@ -52,56 +52,20 @@ def test_health_core_ok(monkeypatch):
     assert list(report.packages) == [CORE]
     names = [c.name for c in core]
 
-    assert names == ["torch", "curvlinops-for-pytorch", "autograd", "float64", "torchvision"]
+    assert names == ["torch", "autograd", "float64", "torchvision"]
     assert all(c.status == "ok" for c in core), core
     assert torch.__version__.split("+")[0] in core[0].detail
-    assert "3.0.1" in core[1].detail
 
     for t in ("vjp", "jvp", "vmap", "vjp_twice"):
-        assert t in core[2].detail
+        assert t in core[1].detail
 
-    assert metadata.version("torchvision") in core[4].detail
+    assert metadata.version("torchvision") in core[3].detail
 
 
 def test_health_core_comes_first(monkeypatch):
     fake_entry_points(monkeypatch)  # the core only
 
     assert next(iter(lk.health().packages)) == CORE
-
-
-def test_health_curvlinops_wrong_pin_is_error(monkeypatch):
-    fake_entry_points(monkeypatch)  # the core only
-
-    real = metadata.version
-
-    def version(dist):
-        return "3.0.0" if dist == "curvlinops-for-pytorch" else real(dist)
-
-    monkeypatch.setattr(metadata, "version", version)
-    report = lk.health()
-    check = report.packages[CORE][1]
-
-    assert check.status == "error"
-    assert "3.0.0" in check.detail and "3.0.1" in check.detail
-    assert not report.ok
-
-
-def test_health_curvlinops_missing_is_error(monkeypatch):
-    fake_entry_points(monkeypatch)  # the core only
-
-    real = metadata.version
-
-    def version(dist):
-        if dist == "curvlinops-for-pytorch":
-            raise metadata.PackageNotFoundError(dist)
-
-        return real(dist)
-
-    monkeypatch.setattr(metadata, "version", version)
-    check = lk.health().packages[CORE][1]
-
-    assert check.status == "error"
-    assert "not installed" in check.detail
 
 
 class BrokenTorchvision(importlib.abc.MetaPathFinder):
@@ -122,7 +86,7 @@ def test_health_torchvision_for_another_torch_is_a_warning(monkeypatch):
 
     monkeypatch.setattr(sys, "meta_path", [BrokenTorchvision(), *sys.meta_path])
     report = lk.health()
-    check = report.packages[CORE][4]
+    check = report.packages[CORE][3]
 
     assert check.name == "torchvision"
     assert check.status == "warning"
@@ -144,7 +108,7 @@ def test_health_torchvision_missing_is_ok(monkeypatch):
         return real(dist)
 
     monkeypatch.setattr(metadata, "version", version)
-    check = lk.health().packages[CORE][4]
+    check = lk.health().packages[CORE][3]
 
     assert check.status == "ok"
     assert "not installed" in check.detail
@@ -289,7 +253,7 @@ def test_health_probe_failure_is_error(monkeypatch):
         vjp=True, vmap=True, failures={"jvp": "aten::foo", "vjp_twice": "bar"}
     )
     monkeypatch.setattr(lk.core, "probe", lambda *args, **kwargs: caps)
-    check = lk.health().packages[CORE][2]
+    check = lk.health().packages[CORE][1]
 
     assert check.status == "error"
     assert "jvp: aten::foo" in check.detail and "vjp_twice: bar" in check.detail
@@ -320,9 +284,9 @@ def test_health_raising_core_check_is_an_error_check(monkeypatch):
     monkeypatch.setattr(torch.linalg, "cholesky", cholesky)
     report = lk.health()
     names = [c.name for c in report.packages[CORE]]
-    check = report.packages[CORE][3]
+    check = report.packages[CORE][2]
 
-    assert names == ["torch", "curvlinops-for-pytorch", "autograd", "float64", "torchvision"]
+    assert names == ["torch", "autograd", "float64", "torchvision"]
     assert check.status == "error"
     assert "ValueError" in check.detail and "no LAPACK" in check.detail
     assert not report.ok
@@ -359,7 +323,6 @@ def test_health_plugin_cannot_replace_the_core(monkeypatch):
 
     assert [c.name for c in checks] == [
         "torch",
-        "curvlinops-for-pytorch",
         "autograd",
         "float64",
         "torchvision",

@@ -31,7 +31,7 @@ BATCH = 6
 def _model(width: int = 5, out: int = 3) -> nn.Module:
     torch.manual_seed(0)
 
-    return nn.Sequential(nn.Linear(3, width), nn.Tanh(), nn.Linear(width, out)).to(F64)
+    return nn.Sequential(nn.Linear(3, width), nn.Tanh(), nn.Linear(width, out)).to(F64).eval()
 
 
 def _params(model: nn.Module) -> Params:

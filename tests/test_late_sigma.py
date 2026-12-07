@@ -22,7 +22,7 @@ from laplacekit.core import (
     log_lik,
     tree_leaves,
 )
-from laplacekit.curvlinops import KFAC
+from laplacekit.kfac import KFAC
 
 F64 = torch.float64
 PREC = 1.0
@@ -528,7 +528,7 @@ def test_a_per_output_sigma_costs_no_extra_forward(targets, fit):
 
 @pytest.mark.parametrize("fisher", ["exact", "mc", "empirical"])
 def test_kfac_removes_its_hooks_when_the_forward_fails(fisher):
-    """A failure inside Curvlinops' hooked forward leaves no hooks on the module."""
+    """A failure inside the hooked forward leaves no hooks on the module."""
 
     model, x, y = _two_outputs()
     fn = lk.core.ModelFn.from_module(model)
@@ -536,8 +536,7 @@ def test_kfac_removes_its_hooks_when_the_forward_fails(fisher):
 
     class Failing(nn.Module):
         def forward(self, h):
-            # Only Curvlinops' forward runs with grad: KFAC's own forward for the
-            # shapes of the targets runs under no_grad.
+            # Only the hooked forward runs with grad.
             if torch.is_grad_enabled():
                 raise RuntimeError("the forward fails")
 
@@ -545,7 +544,7 @@ def test_kfac_removes_its_hooks_when_the_forward_fails(fisher):
 
     lik = lk.Gaussian(sigma=1.0)
     caps = lk.core.probe(fn, lik, Batch(x, y))
-    model.append(Failing())  # after both Linear layers, so their hooks are installed
+    model.append(Failing()).eval()  # after both Linear layers, so their hooks are installed
     ctx = lk.core.FitContext(fn, lik, lk.core.Layout.by_module(params), caps)
     method = KFAC(fisher=fisher)
 

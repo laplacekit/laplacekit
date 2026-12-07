@@ -549,7 +549,7 @@ def test_bernoulli_check_targets_names_the_bad_range() -> None:
 
 def _bernoulli_data(bad_batch: int):
     torch.manual_seed(0)
-    model = torch.nn.Sequential(torch.nn.Linear(2, 3, bias=False))
+    model = torch.nn.Sequential(torch.nn.Linear(2, 3, bias=False)).eval()
     xs = [torch.randn(4, 2) for _ in range(2)]
     ys = [torch.randint(0, 2, (4, 3)).float() for _ in range(2)]
     ys[bad_batch][0, 0] = 2.0  # a class index where a 0/1 label belongs
@@ -562,7 +562,7 @@ def test_laplace_refuses_bernoulli_targets_before_the_curvature_sees_them(
     bad_batch, monkeypatch
 ) -> None:
     import laplacekit as lk
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     model, data = _bernoulli_data(bad_batch)
     seen: list[Tensor] = []

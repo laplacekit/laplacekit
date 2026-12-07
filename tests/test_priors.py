@@ -337,7 +337,7 @@ F64 = torch.float64
 def _mlp(seed: int = 0) -> nn.Module:
     torch.manual_seed(seed)
 
-    return nn.Sequential(nn.Linear(2, 4), nn.Tanh(), nn.Linear(4, 3)).to(F64)
+    return nn.Sequential(nn.Linear(2, 4), nn.Tanh(), nn.Linear(4, 3)).to(F64).eval()
 
 
 def _rows(n: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -742,7 +742,9 @@ def test_kronsum_refuses_a_new_curvature_without_factors() -> None:
 
     # Same block names, but the layers have no bias.
     torch.manual_seed(0)
-    nobias = nn.Sequential(nn.Linear(2, 4, bias=False), nn.Tanh(), nn.Linear(4, 3, bias=False))
+    nobias = nn.Sequential(
+        nn.Linear(2, 4, bias=False), nn.Tanh(), nn.Linear(4, 3, bias=False)
+    ).eval()
     other = _kfac(nobias.to(F64), x, y, 0.5, _iso())
 
     with pytest.raises(StructureError, match=r"block '0' differs.*with bias.*without bias"):

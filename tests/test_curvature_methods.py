@@ -461,11 +461,11 @@ def test_per_block_is_differentiable_in_params():
 
 
 def test_per_block_requires_merges_members():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     req = core.per_block({"0": KFAC(), "*": DiagGGN()}).requires
 
-    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv2d) and not req.weights
+    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv2d) and req.weights
 
 
 class _TwoPass:
@@ -511,7 +511,7 @@ def test_per_block_member_returning_one_operator():
 
 
 def test_default_choice():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 600), nn.Tanh())
@@ -660,7 +660,7 @@ def _hooked_mlp():
     ids=["custom", "ignore-index", "weighted"],
 )
 def test_default_skips_kfac_when_kfac_cannot_fit(lik):
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params, caps = _hooked_mlp()
     weighted = lik is None
@@ -676,7 +676,7 @@ def test_default_skips_kfac_when_kfac_cannot_fit(lik):
 
 
 def test_kfac_supports_is_what_init_checks():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     assert KFAC.supports(Categorical()) and KFAC.supports(Gaussian(sigma=1.0))
     assert KFAC.supports(Categorical(class_dim=1))
@@ -694,10 +694,12 @@ def test_kfac_supports_is_what_init_checks():
         Categorical(class_dim=1),
         Gaussian(sigma=1.0),
         lk.replace(Gaussian(), sigma=torch.as_tensor(torch.tensor(0.3))),
+        Categorical(ignore_index=255),
     ):
+        assert KFAC.supports(lik, caps, params)
         init(lik)
 
-    for lik in (_Custom(), Categorical(ignore_index=255)):
+    for lik in (_Custom(),):
         assert not KFAC.supports(lik)
 
         with pytest.raises(core.CapabilityError):
@@ -771,7 +773,7 @@ def _big_event(event: int) -> Capabilities:
 
 
 def test_default_uses_sampled_methods_above_max_dense_event():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params = {
         "fc.weight": torch.zeros(3, 2),
@@ -859,7 +861,7 @@ def test_front_door_picks_sampled_kfac_for_a_large_output():
     import laplacekit as lk
 
     torch.manual_seed(0)
-    model = _Repeat(1500)
+    model = _Repeat(1500).eval()
     x = torch.randn(8, 2)
     y = torch.randint(0, 4500, (8,))
     post = lk.laplace(
@@ -1260,7 +1262,7 @@ def test_dense_mc_on_a_large_event_fits(vmapped, monkeypatch):
 
 def test_dense_mc_on_a_large_event_through_the_front_door():
     torch.manual_seed(0)
-    model = _Repeat(1500)
+    model = _Repeat(1500).eval()
     x = torch.randn(8, 2)
     y = torch.randint(0, 4500, (8,))
     post = lk.laplace(
@@ -1290,7 +1292,7 @@ def test_mc_samples_must_be_positive(method):
 
 
 def test_default_skips_kfac_on_selection():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 600), nn.Tanh())
@@ -2289,7 +2291,7 @@ def _template_toy(dtype: torch.dtype):
     """A two-layer net with a bias-less last layer, a Gaussian likelihood and targets."""
 
     torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 2, bias=False)).to(dtype)
+    model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 2, bias=False)).to(dtype).eval()
     lik = lk.replace(Gaussian(), sigma=torch.as_tensor(torch.tensor(0.5, dtype=dtype)))
     x = torch.randn(12, 3, dtype=dtype)
     y = torch.randn(12, 2, dtype=dtype)
@@ -2302,7 +2304,7 @@ def _template_toy(dtype: torch.dtype):
 
 
 def _kfac():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     return KFAC()
 
@@ -2337,8 +2339,8 @@ def test_template_matches_finalize(make_method, dtype):
     """The template has finalize's structure (node types, blocks, static fields, leaf
     shapes and dtypes) and is the zero operator, without reading data."""
 
-    if dtype == torch.bfloat16 and make_method in (TEMPLATED["KFAC"], TEMPLATED["LowRankGGN"]):
-        pytest.skip("Curvlinops and the Nystrom sketch run in float32 or float64")
+    if dtype == torch.bfloat16 and make_method is TEMPLATED["LowRankGGN"]:
+        pytest.skip("the Nystrom sketch runs in float32 or float64")
 
     ctx, params, bs = _template_toy(dtype)
     method = make_method()
@@ -2386,7 +2388,7 @@ def test_kfac_template_keeps_the_kronecker_factors():
 
 
 def test_default_skips_kfac_for_a_block_the_outputs_do_not_reach():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params = {"fc.weight": torch.zeros(3, 2), "aux.weight": torch.zeros(1, 2)}
     hooked = {"fc": nn.Linear, "aux": nn.Linear}
@@ -2408,7 +2410,7 @@ def test_default_skips_kfac_for_a_block_the_outputs_do_not_reach():
 
 
 def test_kfac_init_refuses_parameters_the_outputs_do_not_reach():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     model = nn.Sequential(nn.Linear(3, 2))
     params = {k: v.detach() for k, v in model.named_parameters()}

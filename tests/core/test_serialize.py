@@ -29,7 +29,7 @@ X_TEST = torch.tensor([[0.0, 1.0], [3.0, -1.0], [-2.0, 0.5]], dtype=F64)
 def _mlp(seed: int = 0, dtype: torch.dtype = F64) -> nn.Module:
     torch.manual_seed(seed)
 
-    return nn.Sequential(nn.Linear(2, 16), nn.Tanh(), nn.Linear(16, 3)).to(dtype)
+    return nn.Sequential(nn.Linear(2, 16), nn.Tanh(), nn.Linear(16, 3)).to(dtype).eval()
 
 
 def _data(n: int, seed: int, dtype: torch.dtype = F64) -> list[lk.Batch]:

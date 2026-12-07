@@ -33,7 +33,7 @@ def _regression(bias: bool = True) -> nn.Module:
     state = REF["state_dict"] if bias else REF["nobias_state_dict"]
     model.to(DT).load_state_dict({k: _tensor(v) for k, v in state.items()})
 
-    return model
+    return model.eval()
 
 
 def _classifier() -> nn.Module:

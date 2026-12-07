@@ -15,7 +15,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "curvlinops-for-pytorch==3.0.1",
+    "hessiankit>=0.1,<0.2",
     "packaging>=24",
     "torch >= 2.15",
     "typing-extensions>=4.12",
@@ -152,12 +152,11 @@ convention = "google"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "torch.utils._pytree".msg = "Import pytree helpers strategy laplacekit.core._pytree only."
-"curvlinops".msg = "Only the Curvlinops adapter (laplacekit.curvlinops) imports curvlinops."
+"hessiankit".msg = "Only laplacekit._hessiankit imports hessiankit."
 
 [tool.ruff.lint.per-file-ignores]
 "src/laplacekit/core/_pytree.py" = ["TID251"]
-"src/laplacekit/curvlinops.py" = ["TID251"]
-"tests/test_curvlinops.py" = ["TID251"]  # compares the adapter with Curvlinops itself
+"src/laplacekit/_hessiankit.py" = ["TID251"]
 "docs/examples/*.py" = ["E402", "E501"]  # prose cells hold LaTeX and tables
 "docs/quickstart/*.py" = ["E402", "E501"]
 "docs/plugins/*.py" = ["E402", "E501"]

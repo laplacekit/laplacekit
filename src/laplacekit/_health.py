@@ -40,8 +40,6 @@ Status = TypeAliasType("Status", Literal["ok", "warning", "error"])
 _GROUP = "laplacekit.plugins"
 
 TORCH_FLOOR = "2.15"
-CURVLINOPS = "curvlinops-for-pytorch"
-CURVLINOPS_PIN = "3.0.1"
 
 _CORE = "laplacekit"
 
@@ -210,22 +208,6 @@ def _torch() -> HealthCheck:
     return HealthCheck("torch", "ok", f"{version} (>= {TORCH_FLOOR})")
 
 
-def _curvlinops() -> HealthCheck:
-    try:
-        version = metadata.version(CURVLINOPS)
-    except metadata.PackageNotFoundError:
-        return HealthCheck(CURVLINOPS, "error", f"not installed; KFAC needs =={CURVLINOPS_PIN}")
-
-    if version != CURVLINOPS_PIN:
-        return HealthCheck(
-            CURVLINOPS,
-            "error",
-            f"{version} installed, but the KFAC adapter is pinned to =={CURVLINOPS_PIN}",
-        )
-
-    return HealthCheck(CURVLINOPS, "ok", version)
-
-
 def _autograd() -> HealthCheck:
     """Probe a 2-layer MLP on the CPU."""
 
@@ -255,7 +237,7 @@ def _float64() -> HealthCheck:
 
 
 def _torchvision() -> HealthCheck:
-    """Import torchvision, which Curvlinops pulls in through BackPACK.
+    """Import torchvision, when it is installed.
 
     The core never imports it, but `transformers` and `peft` do. A torchvision built for
     another torch (a PyPI wheel next to a CPU-index torch, say) fails that import with a
@@ -283,7 +265,6 @@ def _torchvision() -> HealthCheck:
 
 _CORE_CHECKS: tuple[tuple[str, Callable[[], HealthCheck]], ...] = (
     ("torch", _torch),
-    (CURVLINOPS, _curvlinops),
     ("autograd", _autograd),
     ("float64", _float64),
     ("torchvision", _torchvision),
@@ -437,8 +418,8 @@ def plugins() -> Plugins:
 def health() -> HealthReport:
     """Check the install: the core, then each plugin registered under `laplacekit.plugins`.
 
-    Core checks: the torch version floor, the exact Curvlinops pin, a probe of a 2-layer
-    CPU MLP (vjp, jvp, vmap, vjp_twice), float64 support, and whether torchvision imports.
+    Core checks: the torch version floor, a probe of a 2-layer CPU MLP (vjp, jvp, vmap,
+    vjp_twice), float64 support, and whether torchvision imports.
     A torchvision built for another torch is a `warning`: the core works, but `transformers`
     and `peft` fail to import. Each plugin gets a `supports`
     check (is the installed laplacekit in its range?), then its own checks. A check or a

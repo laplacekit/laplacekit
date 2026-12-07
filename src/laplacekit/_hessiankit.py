@@ -1,0 +1,294 @@
+"""The one place that calls hessiankit.
+
+`run` computes per-batch curvature sums for hooked layers with `hk.compute`, and
+`kfac_factors` builds the output factors of a built-in likelihood. hessiankit's errors
+become laplacekit's: a model it can't handle is a `CapabilityError`, factors or masks
+that don't fit the outputs are a `StructureError`.
+"""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal, cast
+
+import hessiankit as hk
+import torch
+from torch import Tensor, nn
+
+from laplacekit.core import (
+    Batch,
+    CapabilityError,
+    FitContext,
+    HasEventAxes,
+    Inputs,
+    Likelihood,
+    Outputs,
+    Params,
+    StructureError,
+    stat_dtype,
+)
+from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
+
+Kind = Literal["exact", "mc", "empirical"]
+
+
+@dataclass(frozen=True)
+class _Rows:
+    """A built-in layer rule that also takes several rows per example on dim 0.
+
+    A model can run a layer on k rows per example, stacked on dim 0: both sides of a pair
+    in one call, say. Then the rows count as Curvlinops 3.0.1 counts them: each adds its
+    inputs to `A` in full, as an example would (`rows` records k, and `run` scales `A` by
+    it), and its output gradients to `G`. These sums don't depend on which row belongs to
+    which example when every example weighs the same, so the rows are grouped in order.
+    Per-example weights and masks do depend on it, so a layer with several rows per
+    example refuses them.
+    """
+
+    inner: hk.LayerRule
+    what: str
+    plain: bool
+    batch: dict[str, int]
+    rows: dict[str, int]
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        self.inner.check(module, x, name)
+        n = self.batch["n"]
+
+        if x.shape[0] == n or x.shape[0] % n != 0:
+            return
+
+        self.rows[name] = x.shape[0] // n
+
+        if not self.plain:
+            raise CapabilityError(
+                f"{self.what}: layer {name!r} sees {x.shape[0] // n} rows per example "
+                f"({x.shape[0]} rows for {n} examples), and per-example weights or masks "
+                "need to know which rows belong to which example; fit without them"
+            )
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        return self._grouped(self.inner.inputs(module, x))
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        return self._grouped(self.inner.grads(module, g))
+
+    def _grouped(self, t: Tensor) -> Tensor:
+        """`[k N, T, ...]` as `[N, k T, ...]`; hessiankit refuses other row counts."""
+
+        n = self.batch["n"]
+
+        if t.shape[0] == n or t.shape[0] % n != 0:
+            return t
+
+        return t.reshape(n, -1, *t.shape[2:])
+
+
+def run(
+    ctx: FitContext,
+    params: Params,
+    batch: Batch,
+    factors: Callable[[Tensor], hk.OutputFactors],
+    *,
+    blocks: Sequence[str],
+    what: str,
+    diagonal: bool = False,
+    kfac: Literal["expand", "reduce"] | None = None,
+    output_mask: tuple[Tensor, tuple[int, ...]] | None = None,
+) -> hk.Result:
+    """Run `hk.compute` on one batch for the layers `blocks`, at `params`.
+
+    The model runs through `ctx.model`, so a transform in its forward is included. The
+    results carry a graph in `params` when grad is enabled and a parameter requires it.
+
+    Args:
+        ctx: The fit's context; its model must hold a module.
+        params: The parameters of the blocks, by full name.
+        batch: The batch. Its weights weigh the examples.
+        factors: The output factors, given the outputs.
+        blocks: Module paths of the layers.
+        what: The method's name, put first in error messages.
+        diagonal: Compute the exact GGN diagonal.
+        kfac: Compute the Kronecker factors in this form, as Curvlinops 3.0.1 does: every
+            position in `A`, one `G` for a grouped convolution. With `"expand"` (and no
+            diagonal), a Linear or Conv2d layer may see k rows per example on dim 0.
+        output_mask: The output mask with size 1 on each event axis, and the event axes.
+
+    Returns:
+        hessiankit's result: per layer, sums over the batch and the total weight.
+
+    Raises:
+        CapabilityError: hessiankit can't handle a layer: it has no rule, runs other than
+            once, isn't reached by the outputs, or its parameter is used outside its call;
+            or a layer sees several rows per example, and the batch has weights or a mask.
+        StructureError: The factors, weights or mask don't fit the outputs or the layers.
+    """
+
+    module = ctx.model.module
+
+    if module is None:
+        raise CapabilityError(f"{what} needs a model built from an nn.Module")
+
+    names = [n for b in blocks for n in ctx.layout.blocks[b]]
+    own = {n: params[n] for n in names}
+    layers = set(blocks)
+
+    batch_size: dict[str, int] = {}
+
+    # Every tensor of the layers goes through the model, a bias outside the subset too:
+    # hessiankit differentiates each, and checks its gradient against the layer's.
+    def call(p: Mapping[str, Tensor], x: Inputs) -> Tensor:
+        mine = {n: t for n, t in p.items() if n.rpartition(".")[0] in layers}
+        out = cast(Tensor, ctx.model(mine, x))
+        batch_size["n"] = out.shape[0]
+
+        return out
+
+    rules: Mapping[type[nn.Module], hk.LayerRule] = hk.DEFAULT_RULES
+    rows: dict[str, int] = {}
+
+    if kfac == "expand" and not diagonal:
+        plain = batch.weights is None and output_mask is None
+        own_rules = {
+            t: _Rows(rule, what, plain, batch_size, rows)
+            for t, rule in ((nn.Linear, hk.LinearRule()), (nn.Conv2d, hk.Conv2dRule()))
+        }
+        rules = {**hk.DEFAULT_RULES, **own_rules}
+
+    first = next(iter(own.values()))
+    graph = torch.is_grad_enabled() and any(p.requires_grad for p in own.values())
+    mask, axes = (None, None) if output_mask is None else output_mask
+
+    try:
+        res = hk.compute(
+            module,
+            own,
+            batch.inputs,
+            factors,
+            layers=list(blocks),
+            call=call,
+            diagonal=diagonal,
+            kfac=kfac,
+            a_positions="all" if kfac is not None else None,
+            conv_groups="average" if kfac is not None else None,
+            weights=batch.weights,
+            output_mask=mask,
+            event_axes=axes,
+            dtype=stat_dtype(first.dtype),
+            rules=rules,
+            create_graph=graph,
+        )
+    except (hk.UnsupportedLayerError, hk.CaptureError) as e:
+        raise CapabilityError(f"{what}: {e}") from e
+    except hk.FactorError as e:
+        raise StructureError(f"{what}: {e}") from e
+
+    if not rows:
+        return res
+
+    kron = {b: replace(k, a=k.a * rows.get(b, 1)) for b, k in res.kron.items()}
+
+    return replace(res, kron=kron)
+
+
+def hk_output_mask(lik: Likelihood, f: Outputs, keep: Tensor) -> tuple[Tensor, tuple[int, ...]]:
+    """A position mask in hessiankit's layout, with the output's event axes.
+
+    `keep` is shaped like f without its event axes (`position_mask`). hessiankit takes one
+    axis per output axis, size 1 on the event axes. The event axes come from
+    `HasEventAxes`, else they are the trailing axes of f.
+    """
+
+    ft = cast(Tensor, f)
+
+    if isinstance(lik, HasEventAxes):
+        axes = tuple(sorted({a % ft.ndim for a in lik.event_axes(f)}))
+    else:
+        axes = tuple(range(keep.ndim, ft.ndim))
+
+    for a in axes:
+        keep = keep.unsqueeze(a)
+
+    return keep, axes
+
+
+def kfac_factors(
+    lik: Likelihood,
+    f: Tensor,
+    fisher: Kind,
+    mc_samples: int,
+    generator: torch.Generator | None,
+    targets: Tensor | None,
+) -> hk.OutputFactors:
+    r"""The output factors of a `Categorical`, `Bernoulli` or `Gaussian`, a column each.
+
+    For a Gaussian, the factors carry $\sigma$: a fixed one, per output or a scalar, or
+    1 for the unit Gaussian of a late fit.
+
+    Args:
+        lik: The likelihood.
+        f: The outputs.
+        fisher: Which output Hessian: the exact one, MC draws or the targets' scores.
+        mc_samples: Draws per example for `"mc"`.
+        generator: The generator of the draws for `"mc"`.
+        targets: The targets for `"empirical"`, valid at every position (masked ones
+            replaced). Not read otherwise.
+
+    Returns:
+        The factors, `[E, *f.shape]`.
+
+    Raises:
+        StructureError: A per-output $\sigma$ doesn't fit the outputs, or the factors
+            don't fit them.
+        CapabilityError: The likelihood is not one of the three.
+    """
+
+    y = targets if fisher == "empirical" else None
+
+    try:
+        if isinstance(lik, Categorical):
+            return hk.categorical(
+                f,
+                kind=fisher,
+                targets=y,
+                generator=generator,
+                mc_samples=mc_samples,
+                class_dim=lik.class_dim,
+                grouping="columns",
+            )
+
+        if isinstance(lik, Bernoulli):
+            return hk.bernoulli(
+                f,
+                kind=fisher,
+                targets=y,
+                generator=generator,
+                mc_samples=mc_samples,
+                grouping="columns",
+            )
+
+        if isinstance(lik, Gaussian):
+            sigma = 1.0 if lik.sigma is None else _sigma_like(lik, f)
+
+            return hk.gaussian(
+                f,
+                kind=fisher,
+                sigma=sigma,
+                targets=y,
+                generator=generator,
+                mc_samples=mc_samples,
+                grouping="columns",
+            )
+    except hk.FactorError as e:
+        raise StructureError(str(e)) from e
+
+    raise CapabilityError(
+        f"KFAC supports Categorical, Gaussian and Bernoulli likelihoods, got {type(lik).__name__}"
+    )
+
+
+def _sigma_like(lik: Gaussian, f: Tensor) -> Tensor:
+    """The fixed sigma, checked against f and broadcast to its shape, detached."""
+
+    lik.check_outputs(f)
+
+    return torch.broadcast_to(lik.sigma.detach().to(f.device), f.shape)

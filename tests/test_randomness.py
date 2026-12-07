@@ -34,7 +34,7 @@ def _model() -> nn.Module:
     # Fixed weights, without touching the global RNG the tests seed.
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        return nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 3)).double()
+        return nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 3)).double().eval()
 
 
 def _batches(sizes: Iterable[int] = (5, 3, 4)) -> list[tuple[Tensor, Tensor]]:
