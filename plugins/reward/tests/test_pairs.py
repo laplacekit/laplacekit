@@ -220,6 +220,21 @@ def test_bradley_terry_is_the_softmax_over_the_two_rewards():
     torch.testing.assert_close(lik.log_prob(r, y), torch.sigmoid(r[:, 0] - r[:, 1]).log())
 
 
+def test_diag_ggn_on_pairs_equals_the_dense_ggn_diagonal():
+    """Both sides of a pair go through each layer in one call, two rows per example, so
+    `DiagGGN()` takes its autograd path there; it matches `DenseGGN`'s diagonal."""
+
+    net = _net().eval()
+    diag = _fit(net)
+    dense = _fit(net, lk.DenseGGN())
+
+    assert diag.caps.hooked_rows == {"0": 2, "2": 2}
+
+    for b, op in diag.curvature.blocks.items():
+        want = dense.curvature.blocks[b].mat.diagonal()
+        torch.testing.assert_close(op.diagonal(), want, rtol=1e-10, atol=1e-12)
+
+
 def test_pair_probit_is_probit_of_reward_difference():
     """`lk.predict` on pairs is σ(μ_d / √(1 + π v_d / 8)) on d = r₁ − r₂, with the
     covariance built here from `jacrev` and the Bradley–Terry Hessian."""

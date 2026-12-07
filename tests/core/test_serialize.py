@@ -250,7 +250,13 @@ def test_load_fills_fields_newer_than_the_file_with_their_defaults() -> None:
     blob = torch.load(_saved({"caps": Capabilities(vjp=True)}), weights_only=True)
     fields = blob["spec"]["dict"][0][1]["fields"]
 
-    for name in ("hooked_calls", "hooked_ndim", "hooked_positions", "output_positions"):
+    for name in (
+        "hooked_calls",
+        "hooked_ndim",
+        "hooked_positions",
+        "hooked_rows",
+        "output_positions",
+    ):
         del fields[name]
 
     loaded = lk.load(_forged(blob["spec"]), _mlp())["caps"]

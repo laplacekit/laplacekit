@@ -208,6 +208,8 @@ class _Forward:
     calls: dict[str, int] = dataclasses.field(default_factory=dict)
     ndim: dict[str, int] = dataclasses.field(default_factory=dict)
     positions: dict[str, int] = dataclasses.field(default_factory=dict)
+    inputs: dict[str, int] = dataclasses.field(default_factory=dict)  # first dim of the input
+    rows: dict[str, int] = dataclasses.field(default_factory=dict)
     event_size: int | None = None
     output_positions: int | None = None
 
@@ -275,6 +277,7 @@ def _module_order(module: nn.Module, run: Callable[[], object], found: _Forward)
                     return
 
                 found.ndim[name] = x.ndim
+                found.inputs[name] = x.shape[0] if x.ndim > 0 else 0
                 positions = _layer_positions(m, x, out)
 
                 if positions is not None:
@@ -357,8 +360,9 @@ def probe(
     Returns:
         The `Capabilities`: which transforms work, with the failure messages of those that
         don't, the module order, the hooked Linear and Conv2d types with their call
-        counts, input dims and positions, the event size, the output positions, the tied
-        names, the probed and selected names, and the connected and informed names.
+        counts, input dims, positions and rows per example, the event size, the output
+        positions, the tied names, the probed and selected names, and the connected and
+        informed names.
 
     Raises:
         StructureError: The likelihood is a mapping and the outputs or targets are not
@@ -411,6 +415,7 @@ def probe(
         hooked_calls=found.calls,
         hooked_ndim=found.ndim,
         hooked_positions=found.positions,
+        hooked_rows=found.rows,
         output_positions=found.output_positions,
         module_order=found.order,
         event_size=found.event_size,
@@ -494,6 +499,7 @@ def _order_pass(
     try:
         found.event_size = _event_size(out[0], n)
         found.output_positions = _output_positions(lik, out[0])
+        found.rows = _rows(found.inputs, out[0])
     except StructureError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -501,6 +507,21 @@ def _order_pass(
         found.event_size = found.output_positions = None
 
     return found
+
+
+def _rows(inputs: Mapping[str, int], f: PyTree) -> dict[str, int]:
+    """Rows per example of each layer: its input's first dim over the outputs' batch size.
+
+    Empty unless the outputs are one tensor. A layer whose rows are not a multiple of the
+    examples is left out.
+    """
+
+    if not isinstance(f, Tensor) or f.ndim == 0 or f.shape[0] == 0:
+        return {}
+
+    n = f.shape[0]
+
+    return {name: r // n for name, r in inputs.items() if r > 0 and r % n == 0}
 
 
 def _output_positions(lik: LikelihoodTree, f: PyTree) -> int | None:

@@ -231,7 +231,8 @@ def test_empirical_fisher_is_padding_invariant(vmap):
 
 def test_empirical_fisher_loop_runs_one_example_at_a_time():
     """Without vmap: one forward and one backward per example, each on that example alone,
-    so a batch costs N single-example passes, not N backwards through the whole batch."""
+    so a batch costs N single-example passes, not N backwards through the whole batch.
+    Hooked Linear layers skip the loop: hessiankit runs the batch once."""
 
     ctx, params = _setup(InPlace())
     sizes: list[int] = []
@@ -241,14 +242,17 @@ def test_empirical_fisher_loop_runs_one_example_at_a_time():
         sizes.append(x.shape[0])
         return model(p, x)
 
-    ctx = dataclasses.replace(ctx, model=ModelFn(counted, model.module))
     x, y = _pairs(8)
     method = DiagGGN(fisher="empirical")
-    method.update(
-        method.init(params, ctx), params, Batch(x, y), torch.Generator().manual_seed(0), ctx
-    )
 
-    assert sizes == [1] * 8
+    for caps, want in ((lk.replace(ctx.caps, hooked_types={}), [1] * 8), (ctx.caps, [8])):
+        sizes.clear()
+        c = dataclasses.replace(ctx, model=ModelFn(counted, model.module), caps=caps)
+        method.update(
+            method.init(params, c), params, Batch(x, y), torch.Generator().manual_seed(0), c
+        )
+
+        assert sizes == want
 
 
 def test_from_log_prob_declares_only_log_prob():

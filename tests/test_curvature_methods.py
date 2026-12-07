@@ -2421,3 +2421,300 @@ def test_kfac_init_refuses_parameters_the_outputs_do_not_reach():
 
     with pytest.raises(core.CapabilityError, match=r"(?s)'0\.weight'.*DiagGGN\(fisher='mc'\)"):
         KFAC().init(params, ctx)
+
+
+# --- DiagGGN through hessiankit ------------------------------------------------------------
+
+
+class _Mixed(nn.Module):
+    """A root parameter and a Linear: the root block takes the autograd path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+        self.shift = nn.Parameter(torch.randn(3))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x) + self.shift
+
+
+def _hooked_net(net: str):
+    """A float64 model in eval mode, a Categorical, inputs and labels."""
+
+    torch.manual_seed(0)
+
+    if net == "mlp":
+        model = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3))
+        x, y = torch.randn(12, 4), torch.randint(0, 3, (12,))
+    elif net == "cnn":
+        model = nn.Sequential(
+            nn.Conv2d(2, 4, 3, padding=1),
+            nn.Tanh(),
+            nn.Conv2d(4, 4, 3, stride=2, groups=2),
+            nn.Flatten(),
+            nn.Linear(16, 3),
+        )
+        x, y = torch.randn(12, 2, 6, 6), torch.randint(0, 3, (12,))
+    elif net == "seq":
+        model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3))
+        x, y = torch.randn(12, 5, 4), torch.randint(0, 3, (12, 5))
+    else:
+        model = _Mixed()
+        x, y = torch.randn(12, 4), torch.randint(0, 3, (12,))
+
+    return model.double().eval(), Categorical(), x.double(), y
+
+
+def _probed(model, lik, x, y, fn=None):
+    """A fit context with the probe's capabilities, and the params."""
+
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    fn = ModelFn.from_module(model) if fn is None else fn
+    caps = core.probe(fn, lik, Batch(x, y), params=params)
+
+    return FitContext(fn, lik, Layout.by_module(params), caps), params
+
+
+def _split(x, y, k: int = 3, weights=None):
+    n = x.shape[0] // k
+    w = (lambda i: None) if weights is None else (lambda i: weights[i * n : (i + 1) * n])
+
+    return [Batch(x[i * n : (i + 1) * n], y[i * n : (i + 1) * n], w(i)) for i in range(k)]
+
+
+def _autograd(opts):
+    """Today's implementation, which runs on every block."""
+
+    if opts.get("fisher") == "empirical":
+        return curvature._DiagEmpirical()
+
+    return curvature._DiagJacobian(output_hessian="observed" if opts.get("observed") else "exact")
+
+
+def _assert_same_diag(got, want):
+    assert list(got.blocks) == list(want.blocks)
+
+    for b in want.blocks:
+        torch.testing.assert_close(
+            got.blocks[b].diagonal(), want.blocks[b].diagonal(), rtol=1e-10, atol=1e-13
+        )
+
+
+@pytest.fixture
+def hk_blocks(monkeypatch):
+    """The blocks each hessiankit call computes, in call order."""
+
+    import laplacekit._hessiankit as hk_adapter
+
+    calls: list[tuple[str, ...]] = []
+    run = hk_adapter.run
+
+    def spy(*args, **kwargs):
+        calls.append(tuple(kwargs["blocks"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(hk_adapter, "run", spy)
+
+    return calls
+
+
+_HOOKED = {"mlp": ("0", "2"), "cnn": ("0", "2", "4"), "seq": ("0", "2"), "mixed": ("lin",)}
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+@pytest.mark.parametrize("net", ["mlp", "cnn", "seq", "mixed"])
+def test_hooked_diag_equals_autograd(opts, net, hk_blocks):
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(**opts)
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert set(hk_blocks) == {_HOOKED[net]}
+    _assert_same_diag(got, want)
+
+
+@pytest.mark.parametrize("net", ["mlp", "cnn", "seq"])
+def test_hooked_diag_equals_the_dense_ggn(net, hk_blocks):
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y)))
+
+    assert hk_blocks
+
+    for b, s in block_slices(ctx, names).items():
+        torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)
+
+
+class _Twice(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 4)
+        self.out = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.out(torch.tanh(self.lin(torch.tanh(self.lin(x)))))
+
+
+def test_hooked_diag_routes_by_probe(hk_blocks):
+    """A Linear called twice, rows that aren't one per example, capabilities without the
+    hooked fields (a 1.4 file) or no probe: those blocks take the autograd path."""
+
+    torch.manual_seed(0)
+    model = _Twice().double().eval()
+    lik, x, y = Categorical(), torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    want = _autograd({}).finalize(fold(_autograd({}), params, ctx, bs))
+
+    assert curvature._hooked_blocks(ctx) == ("out",)
+    _assert_same_diag(DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs)), want)
+    assert set(hk_blocks) == {("out",)}
+
+    old = lk.replace(ctx.caps, hooked_calls={}, hooked_ndim={}, hooked_positions={}, hooked_rows={})
+    pairs = lk.replace(ctx.caps, hooked_rows={"lin": 2, "out": 2})
+    unknown = lk.replace(ctx.caps, connected=None)
+
+    for caps in (old, pairs, unknown, Capabilities(vjp=True, vmap=True)):
+        c = dataclasses.replace(ctx, caps=caps)
+        hk_blocks.clear()
+
+        assert curvature._hooked_blocks(c) == ()
+        _assert_same_diag(DiagGGN().finalize(fold(DiagGGN(), params, c, bs)), want)
+        assert hk_blocks == []
+
+
+def test_hooked_diag_skips_tied_and_partial_blocks():
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 3))
+    model[2].weight = model[0].weight
+    model = model.double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    fn = ModelFn.from_module(model)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    caps = core.probe(fn, Categorical(), Batch(x, y), params=params)
+    ctx = FitContext(fn, Categorical(), Layout.by_module(params), caps)
+
+    # "0.weight" is tied to "2.weight"; block "2" holds only its bias.
+    assert "0.weight" in caps.tied and list(ctx.layout.blocks["2"]) == ["2.bias"]
+    assert curvature._hooked_blocks(ctx) == ("4",)
+    _assert_same_diag(
+        DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y))),
+        _autograd({}).finalize(fold(_autograd({}), params, ctx, _split(x, y))),
+    )
+
+    # A block without its weight in the subset.
+    bias_only = {"4.bias": params["4.bias"], "0.weight": params["0.weight"]}
+    c = FitContext(fn, Categorical(), Layout.by_module(bias_only), caps)
+
+    assert curvature._hooked_blocks(c) == ()
+
+
+def test_hooked_diag_weights_and_masks(hk_blocks):
+    """Weighted batches with void labels, on sequence logits and on a segmentation head
+    behind a strided convolution, equal the autograd path."""
+
+    torch.manual_seed(0)
+    seq = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).double().eval()
+    xs, ys = torch.randn(12, 5, 4, dtype=torch.float64), torch.randint(0, 3, (12, 5))
+    ys[0, 1] = ys[3, :] = ys[7, 4] = -100
+
+    seg = nn.Sequential(nn.Conv2d(2, 4, 3, stride=2, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1))
+    seg = seg.double().eval()
+    xg, yg = torch.randn(12, 2, 6, 6, dtype=torch.float64), torch.randint(0, 3, (12, 3, 3))
+    yg[1, 0, 2] = yg[4] = yg[9, 1, :] = 255
+
+    cases = [
+        (seq, Categorical(ignore_index=-100), xs, ys),
+        (seg, Categorical(class_dim=1, ignore_index=255), xg, yg),
+    ]
+    weights = torch.rand(12, dtype=torch.float64) + 0.5
+
+    for model, lik, x, y in cases:
+        ctx, params = _probed(model, lik, x, y)
+        bs = _split(x, y, weights=weights)
+
+        for opts in ({}, {"observed": True}, {"fisher": "empirical"}):
+            hk_blocks.clear()
+            method = DiagGGN(**opts)
+            got = fold(method, params, ctx, bs)
+            want = fold(_autograd(opts), params, ctx, bs)
+
+            assert hk_blocks and torch.equal(got.weight, want.weight)
+            _assert_same_diag(method.finalize(got), _autograd(opts).finalize(want))
+
+
+def test_hooked_functional_reuse_raises():
+    """A weight also used outside its layer's call: hessiankit's check names the layer."""
+
+    class Reuse(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+
+            self.lin = nn.Linear(4, 3)
+
+        def forward(self, x: Tensor) -> Tensor:
+            return self.lin(x) + x @ self.lin.weight.T
+
+    torch.manual_seed(0)
+    model = Reuse().double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, Categorical(), x, y)
+
+    with pytest.raises(lk.CapabilityError, match=r"DiagGGN: lin\.weight: .*outside lin's call"):
+        fold(DiagGGN(), params, ctx, _split(x, y))
+
+
+def test_modelfn_transform_included_diag(hk_blocks):
+    """A transform in the `ModelFn`'s forward is part of the model hessiankit sees."""
+
+    model, lik, x, y = _hooked_net("mlp")
+
+    def scaled(p, xb):
+        return 2.0 * torch.func.functional_call(model, p, (xb,)) - 1.0
+
+    ctx, params = _probed(model, lik, x, y, fn=ModelFn(scaled, model))
+    full, names = exact_ggn(ctx, params, x)
+    op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y)))
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    for b, s in block_slices(ctx, names).items():
+        torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)
+
+
+def test_hooked_diag_at_params_other_than_the_module_s():
+    """The fit's params, not the module's own, for hooked and autograd blocks alike."""
+
+    model, lik, x, y = _hooked_net("mixed")
+    ctx, params = _probed(model, lik, x, y)
+    moved = {k: v + 0.3 for k, v in params.items()}
+    bs = _split(x, y)
+
+    got = DiagGGN().finalize(fold(DiagGGN(), moved, ctx, bs))
+    want = _autograd({}).finalize(fold(_autograd({}), moved, ctx, bs))
+
+    _assert_same_diag(got, want)
+
+
+def test_hooked_diag_is_differentiable_by_hand():
+    """D8: a by-hand fit is differentiable in the params, as the autograd path is."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grads(method):
+        p = {k: v.clone().requires_grad_() for k, v in params.items()}
+        stat = fold(method, p, ctx, bs)
+        total = sum((v * torch.arange(v.numel(), dtype=v.dtype)).sum() for v in stat.sum.values())
+
+        return torch.autograd.grad(total, list(p.values()))
+
+    for g, w in zip(grads(DiagGGN()), grads(_autograd({})), strict=True):
+        torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)

@@ -267,6 +267,11 @@ class Capabilities:
             first call. For a Linear, the product of its input's middle dims (1 for an
             `[N, D]` input, `T` for `[N, T, D]`); for a Conv2d, the height times the width
             of its output.
+        hooked_rows: Rows per example of each module in `hooked_types`, at its first call:
+            the first dim of its input over the outputs' batch size. 1 for most models; 2
+            for a model that runs both sides of a pair through one call, stacked on dim 0.
+            Not recorded when the outputs are not one tensor, or the rows are not a
+            multiple of the examples.
         output_positions: Positions per example of the outputs: the entries of f without
             the likelihood's event axes (`HasEventAxes`), divided by the examples. `None`
             when not probed, when the likelihood doesn't give its event axes, or when the
@@ -310,6 +315,7 @@ class Capabilities:
     hooked_calls: Mapping[str, int] = added_static(default_factory=dict[str, int])
     hooked_ndim: Mapping[str, int] = added_static(default_factory=dict[str, int])
     hooked_positions: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_rows: Mapping[str, int] = added_static(default_factory=dict[str, int])
     output_positions: int | None = added_static(default=None)
     module_order: tuple[str, ...] = static(default=())
     tied: Mapping[str, tuple[str, ...]] = static(default_factory=dict[str, tuple[str, ...]])

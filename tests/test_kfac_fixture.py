@@ -201,6 +201,7 @@ def test_posterior_1_4_caps_load_with_the_newer_fields_empty():
     assert post.caps.module_order == ("0", "2", "4")
     assert post.caps.hooked_calls == {} and post.caps.hooked_ndim == {}
     assert post.caps.hooked_positions == {} and post.caps.output_positions is None
+    assert post.caps.hooked_rows == {}
 
 
 def test_posterior_1_4_predicts_the_saved_probabilities():

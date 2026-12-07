@@ -24,10 +24,11 @@ from types import EllipsisType
 from typing import Any, Generic, Literal, Self, cast
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.func import grad, jacrev, jvp, vjp, vmap
 from typing_extensions import TypeAliasType, TypeVar
 
+import laplacekit._hessiankit as _hessiankit
 from laplacekit import core
 from laplacekit.core import (
     Batch,
@@ -40,6 +41,7 @@ from laplacekit.core import (
     Inputs,
     Joint,
     Likelihood,
+    ModelFn,
     OutputHessian,
     Params,
     PerBlockCurvature,
@@ -1104,6 +1106,166 @@ class _DenseEmpirical:
         return _dense_template(params, ctx, self.joint)
 
 
+def _restricted(
+    params: Params, ctx: FitContext, blocks: Sequence[str]
+) -> tuple[Params, FitContext]:
+    """The params and context of some blocks; the model still sees every param in `params`."""
+
+    layout = ctx.layout.restrict(blocks)
+    names = {n for ns in layout.blocks.values() for n in ns}
+    own = {n: p for n, p in params.items() if n in names}
+    rest = {n: p for n, p in params.items() if n not in names}
+    model = ctx.model
+
+    def forward(q: Params, x: Inputs) -> Any:
+        return model({**rest, **q}, x)
+
+    return own, replace(ctx, model=ModelFn(forward, model.module), layout=layout)
+
+
+def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
+    """Whether the probe says hessiankit can take `block` as it is.
+
+    An `nn.Linear` (input `[N, ..., D]`) or `nn.Conv2d` (input `[N, C, H, W]`) called once
+    per forward, on one row per example, whose weight (and maybe bias) are the subset's
+    names for the block, none tied, all reaching the outputs. A field the probe left
+    empty (capabilities saved by laplacekit 1.4) rules the block out.
+    """
+
+    kind = caps.hooked_types.get(block)
+    ndim = caps.hooked_ndim.get(block)
+
+    if kind not in (nn.Linear, nn.Conv2d) or ndim is None:
+        return False
+
+    if caps.hooked_calls.get(block) != 1 or caps.hooked_rows.get(block) != 1:
+        return False
+
+    if (kind is nn.Linear and ndim < 2) or (kind is nn.Conv2d and ndim != 4):
+        return False
+
+    own = {f"{block}.weight", f"{block}.bias"}
+
+    if f"{block}.weight" not in names or not set(names) <= own:
+        return False
+
+    connected = caps.connected or frozenset()
+
+    return all(n in connected and n not in caps.tied for n in names)
+
+
+def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
+    """The blocks `DiagGGN` hands to hessiankit, decided from the probe before any data."""
+
+    if ctx.model.module is None or ctx.caps.connected is None:
+        return ()
+
+    return tuple(b for b, names in ctx.layout.blocks.items() if _hookable(b, names, ctx.caps))
+
+
+@pytree
+class _DiagSplit:
+    r"""The exact (or observed, or empirical) GGN diagonal, through hessiankit where it can.
+
+    The blocks `_hooked_blocks` picks go to hessiankit, which backpropagates each output
+    factor through the whole batch once and squares the per-example gradients of each
+    layer from its inputs and output gradients. The other blocks take the per-example
+    autograd path (`_DiagJacobian`, or `_DiagEmpirical`). Both give the same numbers.
+
+    Args:
+        fisher: `"exact"` or `"empirical"`.
+        observed: The observed Hessian at the targets, with `"exact"`.
+    """
+
+    fisher: Literal["exact", "empirical"] = static(default="exact")
+    observed: bool = static(default=False)
+
+    def _autograd(self) -> "_DiagJacobian | _DiagEmpirical":
+        if self.fisher == "empirical":
+            return _DiagEmpirical()
+
+        return _DiagJacobian(output_hessian="observed" if self.observed else "exact")
+
+    @property
+    def requires(self) -> Requirements:
+        """What the autograd path needs; hooks never are."""
+
+        return self._autograd().requires
+
+    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
+        """Zero diagonals per block, as the autograd path gives them."""
+
+        return self._autograd().init(params, ctx)
+
+    def update(
+        self,
+        stat: SumStat,
+        params: Params,
+        batch: Batch,
+        generator: torch.Generator,
+        ctx: FitContext,
+        /,
+    ) -> SumStat:
+        r"""Add $\sum_n w_n C_n$ over the batch, by hessiankit or autograd per block.
+
+        Raises:
+            ValueError: `batch.weights` has a negative entry.
+            CapabilityError: The batch has no targets and the method needs them, or
+                hessiankit can't handle a block after all (a weight also used outside its
+                layer's call, say); the message names the block.
+            StructureError: As the autograd path raises.
+        """
+
+        w = _weights(batch, stat.weight)
+        hooked = _hooked_blocks(ctx)
+        rest = tuple(b for b in ctx.layout.blocks if b not in hooked)
+        sums = dict(stat.sum)
+
+        if rest:
+            p, c = _restricted(params, ctx, rest)
+            part = SumStat({b: stat.sum[b] for b in rest}, stat.weight)
+            sums.update(self._autograd().update(part, p, batch, generator, c).sum)
+
+        if hooked:
+            p, c = _restricted(params, ctx, hooked)
+
+            def factors(f: Tensor) -> Any:
+                return _hessiankit.diag_factors(
+                    ctx.likelihood,
+                    f,
+                    fisher=self.fisher,
+                    observed=self.observed,
+                    generator=generator,
+                    inputs=batch.inputs,
+                    targets=batch.targets,
+                )
+
+            res = _hessiankit.run(
+                c, p, batch, factors, blocks=hooked, what="DiagGGN", diagonal=True
+            )
+
+            for b in hooked:
+                d = res.diagonal[b]
+                per = {f"{b}.weight": d.weight}
+
+                if d.bias is not None:
+                    per[f"{b}.bias"] = d.bias
+
+                sums[b] = stat.sum[b] + c.layout.flatten(per, b).to(stat.weight.dtype)
+
+        return SumStat(sums, stat.weight + w.sum())
+
+    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
+        r"""$\bar{C}$ per block, as `Diag` operators."""
+
+        return _finalize_diag(stat)
+
+    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
+        """Zero `Diag` operators per block."""
+
+        return _diag_template(params, ctx)
+
+
 class _Delegating(Generic[D]):
     """Forwards a curvature method's steps to the implementation its options pick."""
 
@@ -1185,12 +1347,12 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
 
     `fisher` picks $H_n$ (see `Fisher`):
 
-    - `"exact"`: the closed form, through $E$ VJPs per example (needs vjp and vmap). It
-      forms the $E$ per-example gradients, so a batch of $N$ examples costs about $N E$
-      backward passes of one example and holds $N P$ numbers per output entry. On a large
-      network that is far slower than `KFAC()` or `"mc"`, which cost a few backward passes
-      of the whole batch: an MLP with 235,000 parameters and $E = 10$ takes about a minute
-      on 5,000 examples on a CPU, against under a second for `KFAC()`.
+    - `"exact"`: the closed form. On an `nn.Linear` or `nn.Conv2d` block, hessiankit
+      computes it from the layer's inputs and output gradients: about $E$ backward passes
+      of the whole batch, one per output entry, as for `KFAC()`. Every other block takes
+      $E$ VJPs per example (needs vjp and vmap), which form the per-example gradients: a
+      batch of $N$ examples costs about $N E$ backward passes of one example. That is far
+      slower on a large network.
     - `"mc"`: the Monte Carlo Fisher from plain backward passes: for each of the
       $S$ draws $\tilde{y}_n \sim p(y \mid f_n)$, one backward of
       $\sum_n \sqrt{w_n} \log p(\tilde{y}_n \mid f_n)$, squared. Needs nothing from the
@@ -1199,6 +1361,14 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
 
     `observed=True` takes the Hessian of $-\log p(y \mid f)$ at the batch's targets
     instead of the Fisher, which can be indefinite (a heteroscedastic Gaussian).
+
+    With `"exact"`, `"empirical"` and `observed=True`, the probe decides before any data
+    which blocks go to hessiankit (`Capabilities.hooked_types` and the other `hooked_*`
+    fields): a Linear or Conv2d called once per forward, on one row per example, with
+    its weight in the subset and no tied or unreached tensor. Both paths give the same
+    numbers. A weight also used outside its layer's call is caught only during the fit,
+    and raises `CapabilityError`. Put the model in eval mode first: hessiankit warns
+    about a module in training mode. `"mc"` never uses hessiankit.
 
     Args:
         fisher: Which Fisher, `"exact"`, `"mc"` or `"empirical"`.
@@ -1223,10 +1393,7 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
         if self.fisher == "mc":
             return _DiagSampled(mc_samples=self.mc_samples or 1)
 
-        if self.fisher == "empirical":
-            return _DiagEmpirical()
-
-        return _DiagJacobian(output_hessian="observed" if self.observed else "exact")
+        return _DiagSplit(fisher=self.fisher, observed=self.observed)
 
 
 @pytree

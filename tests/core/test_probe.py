@@ -350,10 +350,42 @@ def test_output_positions_unknown_without_event_axes_or_one_tensor() -> None:
     assert caps.output_positions is None
 
 
+def test_hooked_rows_per_example() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2))
+
+    assert probe(ModelFn.from_module(m), Gauss(), _batch()).hooked_rows == {"0": 1, "2": 1}
+
+    # Both sides of a pair through one call: the layers see 2 rows per example.
+    def pairs(p: Any, x: Tensor) -> Tensor:
+        r = torch.func.functional_call(m, p, (torch.cat([x, -x]),))
+
+        return r[: x.shape[0]] - r[x.shape[0] :]
+
+    caps = probe(ModelFn(pairs, m), Gauss(), _batch())
+
+    assert caps.hooked_rows == {"0": 2, "2": 2}
+
+
+def test_hooked_rows_unknown_without_one_tensor() -> None:
+    class Dict(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 4)
+
+        def forward(self, x: Tensor) -> dict[str, Tensor]:
+            return {"a": self.lin(x)}
+
+    batch = Batch(inputs=torch.randn(4, 3), targets={"a": torch.randint(0, 4, (4,))})
+    caps = probe(ModelFn.from_module(Dict()), {"a": Categorical()}, batch)
+
+    assert caps.hooked == frozenset({"lin"}) and caps.hooked_rows == {}
+
+
 def test_new_capability_fields_default_empty() -> None:
     caps = Capabilities()
 
     assert caps.hooked_calls == {} and caps.hooked_ndim == {} and caps.hooked_positions == {}
+    assert caps.hooked_rows == {}
     assert caps.output_positions is None
 
 

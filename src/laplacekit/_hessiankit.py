@@ -1,7 +1,8 @@
 """The one place that calls hessiankit.
 
-`run` computes per-batch curvature sums for hooked layers with `hk.compute`, and
-`kfac_factors` builds the output factors of a built-in likelihood. hessiankit's errors
+`run` computes per-batch curvature sums for hooked layers with `hk.compute`.
+`kfac_factors` builds the output factors of a built-in likelihood for KFAC, and
+`diag_factors` those of any likelihood for the exact GGN diagonal. hessiankit's errors
 become laplacekit's: a model it can't handle is a `CapabilityError`, factors or masks
 that don't fit the outputs are a `StructureError`.
 """
@@ -25,6 +26,10 @@ from laplacekit.core import (
     Outputs,
     Params,
     StructureError,
+    Targets,
+    log_prob,
+    observed_output_hessian,
+    output_hessian,
     stat_dtype,
 )
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
@@ -351,3 +356,79 @@ def _sigma_like(lik: Gaussian, f: Tensor) -> Tensor:
     lik.check_outputs(f)
 
     return torch.broadcast_to(lik.sigma.detach().to(f.device), f.shape)
+
+
+def diag_factors(
+    lik: Likelihood,
+    f: Tensor,
+    *,
+    fisher: Literal["exact", "empirical"],
+    observed: bool,
+    generator: torch.Generator | None,
+    inputs: Inputs,
+    targets: Targets | None,
+) -> hk.OutputFactors:
+    r"""Output factors for the diagonal GGN, one per entry of an example's output.
+
+    With `"exact"`, the factors are $A e_c$ for each basis vector $e_c$ of an example's
+    whole output (every position and class), with $A A^\top = H$ the likelihood's square
+    root (`output_hessian`). With `observed`, they come from the eigendecomposition of the
+    observed Hessian at the targets, with a sign each, since it can be indefinite. With
+    `"empirical"`, the one factor is the score $\nabla_f \log p(y \mid f)$. Each applies
+    the likelihood's masks, as `output_hessian` and `log_prob` do, so masked positions
+    get zero factors.
+
+    Args:
+        lik: The likelihood.
+        f: The outputs.
+        fisher: The closed-form Fisher, or the score at the targets.
+        observed: Use the observed Hessian at the targets. Needs `fisher="exact"`.
+        generator: Passed to `output_hessian`; the closed form draws nothing.
+        inputs: The batch's inputs, for the likelihood's mask.
+        targets: The batch's targets. Needed by `observed` and `"empirical"`.
+
+    Returns:
+        The factors, `[E, *f.shape]`, with $E$ the entries of one example's output for
+        `"exact"` and one for `"empirical"`.
+
+    Raises:
+        CapabilityError: `observed` or `"empirical"` without targets.
+    """
+
+    if fisher == "empirical" or observed:
+        if targets is None:
+            what = 'DiagGGN(fisher="empirical")' if fisher == "empirical" else "observed=True"
+            raise CapabilityError(f"{what} needs targets, but the batch has none")
+
+        return _target_factors(lik, f, observed=observed, inputs=inputs, targets=targets)
+
+    hess = output_hessian(
+        lik, f, generator=generator, inputs=inputs, targets=targets, fisher="exact"
+    )
+    event = f[0].numel()
+    vectors: list[Tensor] = []
+
+    for c in range(event):
+        e = torch.zeros(f.shape[0], event, dtype=f.dtype, device=f.device)
+        e[:, c] = 1
+        vectors.append(hess.sqrt_mv(e.reshape(f.shape)))
+
+    return hk.OutputFactors(torch.stack(vectors))
+
+
+def _target_factors(
+    lik: Likelihood, f: Tensor, *, observed: bool, inputs: Inputs, targets: Targets
+) -> hk.OutputFactors:
+    """The observed Hessian's signed eigenvectors, or the score at the targets."""
+
+    if observed:
+        hess = observed_output_hessian(lik, f, targets, inputs=inputs)
+
+        return hk.from_dense(hess.dense(), tuple(f.shape[1:]))
+
+    with torch.enable_grad():
+        x = f if f.requires_grad else f.detach().requires_grad_()
+        per = log_prob(lik, x, targets, inputs)
+        (score,) = torch.autograd.grad(per.sum(), x, create_graph=f.requires_grad)
+
+    return hk.OutputFactors(score.unsqueeze(0))
