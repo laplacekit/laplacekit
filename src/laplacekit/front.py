@@ -55,10 +55,6 @@ def _name(obj: Any) -> str:
     return qual.split(".<locals>")[0] if qual else type(obj).__name__
 
 
-def _detach(t: Any) -> Any:
-    return t.detach() if isinstance(t, torch.Tensor) else t
-
-
 # laplace-torch's strings, and what to pass here instead.
 _HESSIAN_HINTS = {
     "kron": "lk.KFAC()",
@@ -327,8 +323,8 @@ def laplace(
 
     # Under no_grad: statistics are values here; by-hand fits stay differentiable.
     done = core.run(fit, src, generator=gen)
-    result = tree_map(_detach, done.result)
-    stats = tree_map(_detach, done.stats)
+    result = core.detach_leaves(done.result)
+    stats = core.detach_leaves(done.stats)
     last = stats[-1]
 
     # An example of weight w counts as w examples, so the data seen weigh the curvature's
