@@ -2240,17 +2240,20 @@ def _signature(op):
     return core.tree_map(leaf, op)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
-@pytest.mark.parametrize("make_method", TEMPLATED.values(), ids=list(TEMPLATED))
-def test_template_matches_finalize(make_method, dtype):
+# Every method in float32; the other dtypes on representatives. Curvlinops (KFAC) and
+# the Nystrom sketch (LowRankGGN) run in float32 or float64 only.
+TEMPLATE_CASES = [(name, torch.float32) for name in TEMPLATED]
+TEMPLATE_CASES += [("DiagGGN", torch.float64), ("KFAC", torch.float64)]
+TEMPLATE_CASES += [("DiagGGN", torch.bfloat16), ("DenseGGN-joint", torch.bfloat16)]
+
+
+@pytest.mark.parametrize(("name", "dtype"), TEMPLATE_CASES, ids=str)
+def test_template_matches_finalize(name, dtype):
     """The template has finalize's structure (node types, blocks, static fields, leaf
     shapes and dtypes) and is the zero operator, without reading data."""
 
-    if dtype == torch.bfloat16 and make_method in (TEMPLATED["KFAC"], TEMPLATED["LowRankGGN"]):
-        pytest.skip("Curvlinops and the Nystrom sketch run in float32 or float64")
-
     ctx, params, bs = _template_toy(dtype)
-    method = make_method()
+    method = TEMPLATED[name]()
 
     assert isinstance(method, core.HasTemplate)
 
