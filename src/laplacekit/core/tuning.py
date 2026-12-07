@@ -19,7 +19,7 @@ from typing_extensions import TypeAliasType, TypeVar
 
 from laplacekit.core._pytree import tree_leaves, tree_leaves_with_path, tree_map
 from laplacekit.core.curvature import wide_dtype
-from laplacekit.core.likelihoods import Likelihood, LikelihoodTree, unit
+from laplacekit.core.likelihoods import Likelihood, LikelihoodTree, _leaf_likelihoods, unit
 from laplacekit.core.posteriors import Prior, TunablePrior
 from laplacekit.core.types import Batch, StructureError
 
@@ -137,17 +137,12 @@ def likelihood_hyperparameters(likelihood: LikelihoodTree, /) -> dict[str, Tenso
         Each `TunableLikelihood.tunable()` entry, prefixed with its key in a mapping.
     """
 
-    if isinstance(likelihood, Mapping):
-        return {
-            f"{k}.{name}": t
-            for k, sub in likelihood.items()
-            for name, t in likelihood_hyperparameters(sub).items()
-        }
-
-    if isinstance(likelihood, TunableLikelihood):
-        return dict(likelihood.tunable())
-
-    return {}
+    return {
+        "".join(f"{k}." for k in path) + name: t
+        for path, leaf in _leaf_likelihoods(likelihood)
+        if isinstance(leaf, TunableLikelihood)
+        for name, t in leaf.tunable().items()
+    }
 
 
 def hyperparameters(posterior: object, /) -> dict[str, Tensor]:
@@ -231,13 +226,8 @@ def check_fit_time(
     if not isinstance(posterior, HasLikelihood):
         return
 
-    def walk(lik: LikelihoodTree, where: str) -> None:
-        if isinstance(lik, Mapping):
-            for k, sub in lik.items():
-                walk(sub, f"{where}[{k!r}]")
-
-            return
-
+    for keys, lik in _leaf_likelihoods(posterior.likelihood):
+        where = "likelihood" + "".join(f"[{k!r}]" for k in keys)
         fit_time = tree_leaves(unit(lik))
 
         for path, leaf in tree_leaves_with_path(lik):
@@ -254,8 +244,6 @@ def check_fit_time(
                     "the new value, or make the hyperparameter late (leave it out of unit(), "
                     "as a LateLikelihood whose unit() is another object)"
                 )
-
-    walk(posterior.likelihood, "likelihood")
 
 
 def detach_leaves(tree: P) -> P:
