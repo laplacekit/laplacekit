@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 import torch
+from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from torch import nn
 from torch.torch_version import TorchVersion
@@ -40,6 +41,7 @@ Status = TypeAliasType("Status", Literal["ok", "warning", "error"])
 _GROUP = "laplacekit.plugins"
 
 TORCH_FLOOR = "2.15"
+HESSIANKIT = "hessiankit"
 
 _CORE = "laplacekit"
 
@@ -208,6 +210,29 @@ def _torch() -> HealthCheck:
     return HealthCheck("torch", "ok", f"{version} (>= {TORCH_FLOOR})")
 
 
+def _hessiankit() -> HealthCheck:
+    """hessiankit, which computes KFAC, inside the range laplacekit's metadata requires."""
+
+    required = next(
+        line
+        for line in metadata.requires(_CORE) or ()
+        if Requirement(line).name == HESSIANKIT and Requirement(line).marker is None
+    )
+    specifier = Requirement(required).specifier
+
+    try:
+        version = metadata.version(HESSIANKIT)
+    except metadata.PackageNotFoundError:
+        return HealthCheck(HESSIANKIT, "error", f"not installed; laplacekit needs {required}")
+
+    if not specifier.contains(version, prereleases=True):
+        return HealthCheck(
+            HESSIANKIT, "error", f"{version} installed, but laplacekit needs {required}"
+        )
+
+    return HealthCheck(HESSIANKIT, "ok", f"{version} (laplacekit needs {required})")
+
+
 def _autograd() -> HealthCheck:
     """Probe a 2-layer MLP on the CPU."""
 
@@ -265,6 +290,7 @@ def _torchvision() -> HealthCheck:
 
 _CORE_CHECKS: tuple[tuple[str, Callable[[], HealthCheck]], ...] = (
     ("torch", _torch),
+    (HESSIANKIT, _hessiankit),
     ("autograd", _autograd),
     ("float64", _float64),
     ("torchvision", _torchvision),
@@ -418,7 +444,8 @@ def plugins() -> Plugins:
 def health() -> HealthReport:
     """Check the install: the core, then each plugin registered under `laplacekit.plugins`.
 
-    Core checks: the torch version floor, a probe of a 2-layer CPU MLP (vjp, jvp, vmap,
+    Core checks: the torch version floor, hessiankit inside the range laplacekit
+    requires, a probe of a 2-layer CPU MLP (vjp, jvp, vmap,
     vjp_twice), float64 support, and whether torchvision imports.
     A torchvision built for another torch is a `warning`: the core works, but `transformers`
     and `peft` fail to import. Each plugin gets a `supports`

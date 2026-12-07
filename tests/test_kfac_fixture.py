@@ -202,6 +202,17 @@ def test_posterior_1_4_caps_load_with_the_newer_fields_empty():
     assert post.caps.hooked_positions == {} and post.caps.output_positions is None
 
 
+def test_posterior_1_4_predicts_the_saved_probabilities():
+    model, _, x = posterior_setup()
+    post = lk.load(POSTERIOR, model)
+    want = torch.load(NUMBERS)["posterior_probs"]
+
+    pred = lk.predict(post, x)
+
+    assert isinstance(pred, torch.distributions.Categorical)
+    torch.testing.assert_close(pred.probs, want, rtol=1e-6, atol=1e-9)
+
+
 @pytest.mark.parametrize("fisher", ["exact", "mc1", "empirical"])
 def test_grouped_conv_matches_fixture(fisher, frozen):
     """A Conv2d with 2 groups gets one full G and one A over a group's inputs."""

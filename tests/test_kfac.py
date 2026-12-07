@@ -1,5 +1,8 @@
 import copy
+import importlib
+import io
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -1041,6 +1044,80 @@ def test_curvlinops_module_reexports_kfac():
 
     assert curvlinops.KFAC is lk.KFAC and curvlinops.KronStat is KronStat
     assert curvlinops.Fisher is lk.curvature.Fisher
+
+
+def _with_class(spec, old: str, new: str):
+    """`spec` with every class key `old` written as `new`."""
+
+    if isinstance(spec, dict):
+        out = {k: _with_class(v, old, new) for k, v in spec.items()}
+
+        if out.get("class") == old:
+            out["class"] = new
+
+        return out
+
+    if isinstance(spec, (list, tuple)):
+        return type(spec)(_with_class(v, old, new) for v in spec)
+
+    return spec
+
+
+def _as_1_4(obj, name: str) -> io.BytesIO:
+    """`obj` saved as laplacekit 1.4 did: its class under `laplacekit.curvlinops`."""
+
+    buf = io.BytesIO()
+    lk.save(obj, buf)
+    buf.seek(0)
+    blob = torch.load(buf, weights_only=True)
+    blob["spec"] = _with_class(
+        blob["spec"], f"laplacekit.kfac:{name}", f"laplacekit.curvlinops:{name}"
+    )
+
+    out = io.BytesIO()
+    torch.save(blob, out)
+    out.seek(0)
+
+    return out
+
+
+@pytest.fixture
+def without_curvlinops_module(monkeypatch):
+    """Hides `laplacekit.curvlinops`, as 2.0 will: importing it raises `ImportError`."""
+
+    import laplacekit
+
+    monkeypatch.setitem(sys.modules, "laplacekit.curvlinops", None)
+    monkeypatch.delattr(laplacekit, "curvlinops", raising=False)
+
+    with pytest.raises(ImportError):
+        importlib.import_module("laplacekit.curvlinops")
+
+
+def test_1_4_kfac_class_key_loads(without_curvlinops_module):
+    model = nn.Linear(2, 1)
+    est = lk.KFAC(fisher="mc", mc_samples=3)
+
+    got = lk.load(_as_1_4(est, "KFAC"), model)
+
+    assert type(got) is lk.KFAC and got == est
+
+
+def test_1_4_kronstat_class_key_loads(without_curvlinops_module):
+    model = nn.Linear(2, 1)
+    stat = KronStat(
+        a={"0": torch.eye(3, dtype=torch.float64)},
+        g={"0": 2 * torch.eye(1, dtype=torch.float64)},
+        weight=torch.tensor(4.0, dtype=torch.float64),
+        shapes=(("0", True, (1, 2)),),
+    )
+
+    got = lk.load(_as_1_4(stat, "KronStat"), model)
+
+    assert type(got) is KronStat and got.shapes == stat.shapes
+    torch.testing.assert_close(got.a["0"], stat.a["0"])
+    torch.testing.assert_close(got.g["0"], stat.g["0"])
+    torch.testing.assert_close(got.weight, stat.weight)
 
 
 class _PairScorer(nn.Module):

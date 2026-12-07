@@ -92,6 +92,14 @@ def serializable(obj: T, /) -> T:
 serializable(Layout)
 
 
+# Classes saved under an older module path, by their old key. Files from laplacekit 1.4
+# name KFAC and its statistic under `laplacekit.curvlinops`.
+_MOVED: Mapping[str, str] = {
+    "laplacekit.curvlinops:KFAC": "laplacekit.kfac:KFAC",
+    "laplacekit.curvlinops:KronStat": "laplacekit.kfac:KronStat",
+}
+
+
 def _trusted_roots() -> set[str]:
     roots = {"laplacekit"}
 
@@ -326,6 +334,7 @@ class _Reader:
     def _class(self, key: str) -> type:
         """A registered class: imported in this process, or in a trusted package."""
 
+        key = _MOVED.get(key, key)
         module, _, qual = key.partition(":")
 
         if key not in PYTREE_CLASSES:
