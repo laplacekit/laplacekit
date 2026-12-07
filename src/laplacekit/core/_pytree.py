@@ -18,6 +18,7 @@ C = TypeVar("C", bound="type", infer_variance=True)
 
 
 _STATIC = "laplacekit_static"
+_LOADS_DEFAULT = "laplacekit_loads_default"
 
 PYTREE_CLASSES: dict[str, type] = {}
 """Every `@pytree` class, by `"module:qualname"`: the classes `lk.load` may rebuild."""
@@ -49,7 +50,39 @@ def static(**kwargs: Any) -> Any:
     return dataclasses.field(metadata={_STATIC: True}, **kwargs)
 
 
-@dataclass_transform(frozen_default=True, field_specifiers=(dataclasses.field, static))
+@overload
+def added_static(*, default: T) -> T: ...
+
+
+@overload
+def added_static(*, default_factory: Callable[[], T]) -> T: ...
+
+
+def added_static(**kwargs: Any) -> Any:
+    """A `static()` field added after files were saved: `lk.load` gives it its default.
+
+    Only for a field whose default means what a file without it meant (an empty record
+    for "not known"). Other fields missing from a file make `lk.load` raise.
+
+    Args:
+        **kwargs: `default` or `default_factory`, passed to `dataclasses.field`.
+
+    Returns:
+        A dataclass field.
+    """
+
+    return dataclasses.field(metadata={_STATIC: True, _LOADS_DEFAULT: True}, **kwargs)
+
+
+def loads_default(f: dataclasses.Field[Any]) -> bool:
+    """Whether `lk.load` fills `f` with its default when a file lacks it (`added_static`)."""
+
+    return bool(f.metadata.get(_LOADS_DEFAULT, False))
+
+
+@dataclass_transform(
+    frozen_default=True, field_specifiers=(dataclasses.field, static, added_static)
+)
 def pytree(cls: C) -> C:
     """Make `cls` a frozen dataclass registered as a torch pytree node.
 

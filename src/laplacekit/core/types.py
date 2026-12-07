@@ -7,7 +7,7 @@ from typing import Final, cast
 from torch import Tensor, nn
 from typing_extensions import TypeAliasType, TypeIs, TypeVar
 
-from laplacekit.core._pytree import as_pytree, pytree, static, tree_leaves
+from laplacekit.core._pytree import added_static, as_pytree, pytree, static, tree_leaves
 
 T = TypeVar("T", infer_variance=True)
 
@@ -306,10 +306,11 @@ class Capabilities:
     jvp: bool = static(default=False)
     vmap: bool = static(default=False)
     hooked_types: Mapping[str, type[nn.Module]] = static(default_factory=dict[str, type[nn.Module]])
-    hooked_calls: Mapping[str, int] = static(default_factory=dict[str, int])
-    hooked_ndim: Mapping[str, int] = static(default_factory=dict[str, int])
-    hooked_positions: Mapping[str, int] = static(default_factory=dict[str, int])
-    output_positions: int | None = static(default=None)
+    # Added after 1.4: files saved before load them empty (not known).
+    hooked_calls: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_ndim: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_positions: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    output_positions: int | None = added_static(default=None)
     module_order: tuple[str, ...] = static(default=())
     tied: Mapping[str, tuple[str, ...]] = static(default_factory=dict[str, tuple[str, ...]])
     event_size: int | None = static(default=None)

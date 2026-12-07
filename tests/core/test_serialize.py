@@ -20,6 +20,7 @@ from laplacekit.core import (
     Selection,
     StructureError,
 )
+from laplacekit.core._pytree import added_static
 
 F64 = torch.float64
 X_TEST = torch.tensor([[0.0, 1.0], [3.0, -1.0], [-2.0, 0.5]], dtype=F64)
@@ -244,23 +245,45 @@ def test_registered_dataclass_round_trips() -> None:
 
 
 def test_load_fills_fields_newer_than_the_file_with_their_defaults() -> None:
-    caps = {"class": "laplacekit.core.types:Capabilities", "fields": {"vjp": True}}
-    loaded = lk.load(_forged({"dict": [["caps", caps]]}), _mlp())["caps"]
+    """A `Capabilities` saved before its `added_static` fields existed loads them empty."""
+
+    blob = torch.load(_saved({"caps": Capabilities(vjp=True)}), weights_only=True)
+    fields = blob["spec"]["dict"][0][1]["fields"]
+
+    for name in ("hooked_calls", "hooked_ndim", "hooked_positions", "output_positions"):
+        del fields[name]
+
+    loaded = lk.load(_forged(blob["spec"]), _mlp())["caps"]
 
     assert loaded == Capabilities(vjp=True)
     assert loaded.hooked_calls == {} and loaded.output_positions is None
 
 
-def test_load_refuses_a_missing_field_without_a_default() -> None:
-    spec = {"class": f"{__name__}:_Registered", "fields": {}}
+def test_load_refuses_a_missing_field_not_marked_as_added() -> None:
+    """Only `added_static` fields load their default; any other missing field raises."""
+
+    missing = {"class": f"{__name__}:_Defaulted", "fields": {"n": 2}}
 
     with pytest.raises(StructureError, match="other fields"):
-        lk.load(_forged(spec), _mlp())
+        lk.load(_forged(missing), _mlp())
 
     extra = {"class": f"{__name__}:_Registered", "fields": {"n": 2, "m": 3}}
 
     with pytest.raises(StructureError, match="other fields"):
         lk.load(_forged(extra), _mlp())
+
+
+def test_load_fills_a_field_marked_as_added() -> None:
+    spec = {"class": f"{__name__}:_Defaulted", "fields": {"n": 2, "k": 1}}
+
+    assert lk.load(_forged(spec), _mlp()) == _Defaulted(2, k=1)
+
+
+@lk.core.pytree
+class _Defaulted:
+    n: int = lk.core.static()
+    k: int = lk.core.static(default=0)
+    tags: tuple[str, ...] = added_static(default=("old",))
 
 
 @dataclasses.dataclass(frozen=True)

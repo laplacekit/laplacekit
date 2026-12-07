@@ -12,8 +12,8 @@ calls no function from the file: objects are rebuilt field by field, without the
 constructors. A class must be a `@pytree` class (or one registered with `serializable`)
 that is already imported, or one that laplacekit or a plugin registered under the
 `laplacekit.plugins` entry point defines. A function must be registered with
-`serializable`. A field the file lacks, added to its class after the file was written, gets
-its default. The model is not saved: `load` takes it, as `load_state_dict` takes a
+`serializable`. A file must hold every field of its classes, except a field marked as added
+later, which gets its default. The model is not saved: `load` takes it, as `load_state_dict` takes a
 module. The file keeps a fingerprint of the module (each parameter and buffer by name,
 shape, dtype and a hash of its bytes), and `load` checks the model against it.
 """
@@ -31,7 +31,7 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypeVar
 
-from laplacekit.core._pytree import PYTREE_CLASSES
+from laplacekit.core._pytree import PYTREE_CLASSES, loads_default
 from laplacekit.core.layout import Layout
 from laplacekit.core.likelihoods import Likelihood
 from laplacekit.core.model import ModelFn, _ModuleForward
@@ -447,7 +447,7 @@ class _Reader:
         return fn
 
     def _object(self, key: str, fields: Any, depth: int) -> Any:
-        """Rebuild `key` field by field; a field newer than the file gets its default."""
+        """Rebuild `key` field by field; an `added_static` field the file lacks gets its default."""
 
         cls = self._class(key)
         declared = {f.name: f for f in dataclasses.fields(cast(Any, cls))}
@@ -455,10 +455,12 @@ class _Reader:
         if not isinstance(fields, dict) or not set(fields) <= set(declared):
             raise StructureError(f"load: {key} has other fields than the file's")
 
-        newer = {name: _default(f) for name, f in declared.items() if name not in fields}
+        missing = [f for name, f in declared.items() if name not in fields]
 
-        if any(v is dataclasses.MISSING for v in newer.values()):
+        if not all(loads_default(f) for f in missing):
             raise StructureError(f"load: {key} has other fields than the file's")
+
+        newer = {f.name: _default(f) for f in missing}
 
         obj = object.__new__(cls)
 
@@ -475,15 +477,12 @@ class _Reader:
 
 
 def _default(f: dataclasses.Field[Any]) -> Any:
-    """The field's default, a fresh one from its factory, or `dataclasses.MISSING`."""
-
-    if f.default is not dataclasses.MISSING:
-        return f.default
+    """The field's default, or a fresh one from its factory."""
 
     if f.default_factory is not dataclasses.MISSING:
         return f.default_factory()
 
-    return dataclasses.MISSING
+    return f.default
 
 
 def _list(value: Any, what: str) -> list[Any]:
