@@ -617,6 +617,19 @@ def test_factor_cov_zero_draws_keep_the_factor_in_the_graph() -> None:
     torch.testing.assert_close(grad, torch.zeros_like(fac))
 
 
+@pytest.mark.parametrize("n", [4, 20])
+def test_factor_cov_sample_keeps_the_factor_dtype_under_autocast(n: int) -> None:
+    """Without autograd the draws have the factor's dtype under autocast, for one chunk of
+    draws as for several."""
+
+    fac = torch.randn(2, 3, 5)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        draws = FactorCov(fac).sample(n, generator=torch.Generator().manual_seed(1))
+
+    assert draws.dtype == torch.float32
+
+
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_factor_cov_sample_refuses_a_negative_draw_count(requires_grad: bool) -> None:
     """A negative draw count raises on both paths, naming the value."""

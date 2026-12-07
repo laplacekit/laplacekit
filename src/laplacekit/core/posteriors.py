@@ -339,7 +339,7 @@ class FactorCov:
         # gradient in backward; concatenating keeps backward linear in the draws. A single
         # chunk needs neither: it is the result, with no buffer to copy it into.
         tracked = torch.is_grad_enabled() and fac.requires_grad
-        listed = tracked or n_samples <= _FACTOR_DRAW_CHUNK
+        listed = tracked or 0 < n_samples <= _FACTOR_DRAW_CHUNK
         draws = fac.new_empty(0) if listed else fac.new_empty(n_samples, *fac.shape[:-1])
         chunks = []
 
@@ -364,7 +364,11 @@ class FactorCov:
             if not chunks:
                 return torch.einsum("...r,sr->s...", fac, fac.new_zeros(0, r))
 
-            return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+            if tracked:
+                return torch.cat(chunks)
+
+            # The buffer's dtype: autocast may have lowered the projection's.
+            return chunks[0].to(fac.dtype)
 
         return draws
 
