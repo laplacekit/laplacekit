@@ -366,6 +366,36 @@ def test_hooked_rows_per_example() -> None:
     assert caps.hooked_rows == {"0": 2, "2": 2}
 
 
+def test_hooked_rows_hold_for_one_example() -> None:
+    """Rows per example must not depend on the batch size. A sequence-first layer sees `T`
+    rows for any number of examples: `T / 2` on the probe's two examples, `T` on one. It
+    gets no entry. A layer on flattened tokens sees `T` rows per example on both."""
+
+    class SeqFirst(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = nn.Linear(3, 4)
+            self.flat = nn.Linear(3, 4)
+            self.head = nn.Linear(4, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            n, t, d = x.shape
+            seq = self.seq(x.transpose(0, 1)).mean(0)
+            flat = self.flat(x.reshape(n * t, d)).reshape(n, t, -1).mean(1)
+
+            return self.head(seq + flat)
+
+    caps = probe(ModelFn.from_module(SeqFirst()), Gauss(), _batch((4, 8, 3)))
+
+    assert caps.hooked == frozenset({"seq", "flat", "head"})
+    assert caps.hooked_rows == {"flat": 8, "head": 1}
+
+    # One example: nothing to compare against, so the rows stand as seen.
+    one = probe(ModelFn.from_module(SeqFirst()), Gauss(), _batch((1, 8, 3)))
+
+    assert one.hooked_rows == {"seq": 8, "flat": 8, "head": 1}
+
+
 def test_hooked_rows_unknown_without_one_tensor() -> None:
     class Dict(nn.Module):
         def __init__(self) -> None:

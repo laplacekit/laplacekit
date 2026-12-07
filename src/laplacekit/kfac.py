@@ -17,7 +17,7 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypeAliasType
 
-from laplacekit._hessiankit import hk_output_mask, kfac_factors, run
+from laplacekit._hessiankit import hk_output_mask, kfac_factors, layer_refusal, run
 from laplacekit.core import (
     Batch,
     BlockDiag,
@@ -140,6 +140,46 @@ def _mismatched(lik: Likelihood | None, blocks: Iterable[str], caps: Capabilitie
                 'position. Use DenseGGN(fisher="mc") or DiagGGN(fisher="mc"), or leave the '
                 "layer out of the subset"
             )
+
+    return None
+
+
+def _unhookable(
+    lik: Likelihood | None,
+    blocks: Iterable[str],
+    caps: Capabilities,
+    form: Literal["expand", "reduce"] = "expand",
+) -> str | None:
+    """Why hessiankit can't take one of the layers `blocks`, from the probe, or None.
+
+    A layer must run once per forward, on a fixed number of rows per example on dim 0.
+    Several rows per example need `form="expand"` and a likelihood that can't mask. A
+    layer the probe didn't count (a 1.4 file) refuses nothing.
+    """
+
+    masks = lik is not None and _can_mask(lik)
+    rows = form == "expand" and not masks
+
+    for b in blocks:
+        why = layer_refusal(b, caps, rows=rows)
+
+        if why is None:
+            continue
+
+        if caps.hooked_rows.get(b, 1) != 1 and caps.hooked_calls.get(b) == 1:
+            which = (
+                'form="reduce" sums over each example\'s positions'
+                if form == "reduce"
+                else "the likelihood's mask applies per example"
+            )
+
+            return (
+                f"KFAC: {why}, and {which}, which needs to know the rows of each example. "
+                'Use form="expand" without a mask, DiagGGN or DenseGGN, or leave the layer '
+                "out of the subset"
+            )
+
+        return f"KFAC: {why}. Use DiagGGN or DenseGGN, or leave the layer out of the subset"
 
     return None
 
@@ -280,8 +320,11 @@ class KFAC:
 
     Tied tensors are refused, since the hooks see only the layer's own use. So are
     parameters the probe found the outputs don't depend on (`Capabilities.connected`),
-    such as an auxiliary head that runs but isn't returned, and a parameter also used
-    outside its layer's call.
+    such as an auxiliary head that runs but isn't returned, a parameter also used
+    outside its layer's call, and a layer that runs more than once per forward (a shared
+    encoder) or doesn't see the examples on dim 0 of its input (sequence first,
+    `[T, N, D]`). The probe finds the last two before any data
+    (`Capabilities.hooked_calls`, `hooked_rows`).
 
     `form` decides what KFAC does with a layer that sees several positions per example
     (tokens, pixels). `"expand"`, the default, treats each position like an example, as
@@ -370,18 +413,23 @@ class KFAC:
             likelihood: The likelihood, or None to skip its check. KFAC takes `Gaussian`,
                 `Bernoulli` and `Categorical` (any `class_dim`, masked or not).
             caps: The probe's capabilities, read for the tied tensors `caps.tied`, the
-                parameters the outputs depend on, `caps.connected`, and for a likelihood
-                that can mask, the positions of each layer and of the output. None skips
-                these checks.
+                parameters the outputs depend on, `caps.connected`, each layer's calls and
+                rows per example (`caps.hooked_calls`, `caps.hooked_rows`), and for a
+                likelihood that can mask, the positions of each layer and of the output.
+                None skips these checks.
             names: Parameter names. A name of a tied tensor is refused, since the hooks see
                 only one of its uses. So is a name missing from `caps.connected` when the
                 probe recorded it: KFAC can't backpropagate to a layer the outputs don't
-                reach. With a likelihood that can mask, so is a name of a layer whose
-                positions are neither the output's nor one.
+                reach. So is a name of a layer that runs more than once per forward, or
+                doesn't see a fixed number of rows per example on dim 0, when the probe
+                counted its calls. With a likelihood that can mask, so is a name of a layer
+                whose positions are neither the output's nor one, or that sees several
+                rows per example.
 
         Returns:
-            True unless the likelihood, a tied tensor, an unreached parameter or a layer a
-            mask can't reach rules KFAC out.
+            True unless the likelihood, a tied tensor, an unreached parameter, a layer
+            hessiankit can't hook or a layer a mask can't reach rules KFAC out. `init`
+            also refuses several rows per example with `form="reduce"`.
         """
 
         if likelihood is not None and _unsupported(likelihood) is not None:
@@ -392,10 +440,13 @@ class KFAC:
 
         names = list(names)
 
+        blocks = {_block(n) for n in names}
+
         return (
             _aliased(names, caps.tied) is None
             and _unreached(names, caps.connected) is None
-            and _mismatched(likelihood, {_block(n) for n in names}, caps) is None
+            and _mismatched(likelihood, blocks, caps) is None
+            and _unhookable(likelihood, blocks, caps) is None
         )
 
     @property
@@ -427,9 +478,12 @@ class KFAC:
                 another type, and parameters that were `selected`, since hooks see whole
                 tensors), the likelihood has a late hyperparameter with
                 `"empirical"`, a parameter is a tied tensor or one the outputs don't depend
-                on (`caps.connected`), the likelihood can mask and a layer's positions are
-                neither the output's nor one, there are no parameters, or a block has no
-                weight in the subset.
+                on (`caps.connected`), a layer runs more than once per forward or doesn't
+                see a fixed number of rows per example on dim 0 (when the probe counted
+                its calls), a layer sees several rows per example with `form="reduce"` or
+                a likelihood that can mask, the likelihood can mask and a layer's positions
+                are neither the output's nor one, there are no parameters, or a block has
+                no weight in the subset.
         """
 
         unsupported = _unsupported(ctx.likelihood)
@@ -458,6 +512,11 @@ class KFAC:
 
         if mismatched is not None:
             raise CapabilityError(mismatched)
+
+        unhookable = _unhookable(ctx.likelihood, blocks, ctx.caps, self.form)
+
+        if unhookable is not None:
+            raise CapabilityError(unhookable)
 
         p = _first(params)
         dtype = stat_dtype(p.dtype)
@@ -501,8 +560,8 @@ class KFAC:
         Raises:
             CapabilityError: The batch has no targets with `"empirical"` or with a
                 likelihood that masks by its targets, or hessiankit can't handle a layer
-                (a parameter used outside its layer's call, or with `form="reduce"`, a
-                layer that sees several rows per example, say).
+                (a parameter used outside its layer's call, say), or a layer sees another
+                number of rows per example than the probe found, or several with weights.
             ValueError: A `Bernoulli` target lies outside $[0, 1]$ with `"empirical"`.
             StructureError: A per-output $\sigma$ doesn't fit the outputs' event shape, the
                 weights don't fit the batch, or a mask doesn't fit a layer's positions.

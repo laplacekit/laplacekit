@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import importlib
 import io
 import json
@@ -1195,6 +1196,160 @@ def test_reduce_rows_per_example_refused():
 
     with pytest.raises(lk.CapabilityError, match=r"KFAC: .*net\.0"):
         fold(KFAC(form="reduce"), params, ctx, [Batch(x, y)])
+
+
+def test_rows_per_example_are_the_probes():
+    """The probe fixes the rows per example; a batch on which a layer sees another number
+    is refused by name, never regrouped."""
+
+    _, ctx, params, x, y = _pairs(stacked=True)
+    caps = lk.replace(ctx.caps, hooked_rows={"net.0": 3, "net.2": 3})
+    three = dataclasses.replace(ctx, caps=caps)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 12 rows for 6 examples.*3 per"):
+        fold(KFAC(), params, three, [Batch(x, y)])
+
+
+def test_rows_per_example_refuse_reduce_and_masks_at_init():
+    """`form="reduce"` and a likelihood that can mask need one row per example; init
+    refuses a layer with two, before any data."""
+
+    _, ctx, params, _, _ = _pairs(stacked=True)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example"):
+        KFAC(form="reduce").init(params, ctx)
+
+    masked = dataclasses.replace(ctx, likelihood=lk.Categorical(ignore_index=-100))
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example"):
+        KFAC().init(params, masked)
+
+    assert not KFAC.supports(lk.Categorical(ignore_index=-100), ctx.caps, params)
+    assert KFAC.supports(lk.Categorical(), ctx.caps, params)
+
+
+class _Shared(nn.Module):
+    """One encoder on both halves of the input, summed: `enc` runs twice per forward."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(4, 5)
+        self.head = nn.Linear(5, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.enc(x[:, :4])) + torch.tanh(self.enc(x[:, 4:])))
+
+
+class _SeqFirst(nn.Module):
+    """Tokens `[N, T, 4]` through a Linear on `[T, N, 4]`, then a head on the token mean."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(4, 5)
+        self.head = nn.Linear(5, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.enc(x.transpose(0, 1))).mean(0))
+
+
+def _ctx_of(model: nn.Module, x: Tensor, y: Tensor) -> tuple[FitContext, dict[str, Tensor]]:
+    fn = ModelFn.from_module(model)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    caps = probe(fn, lk.Categorical(), Batch(x, y))
+
+    return FitContext(fn, lk.Categorical(), Layout.by_module(params), caps), params
+
+
+@pytest.mark.parametrize(
+    "model, x, match",
+    [
+        (_Shared, (12, 8), r"'enc' runs 2 times"),
+        # T = 8 is a multiple of N = 4: the layer must not be taken as 2 rows per example.
+        (_SeqFirst, (4, 8, 4), r"'enc' doesn't see"),
+        (_SeqFirst, (5, 8, 4), r"'enc' doesn't see"),
+    ],
+    ids=["shared", "seq-first-multiple", "seq-first"],
+)
+def test_layers_hessiankit_refuses_are_refused_at_init(model, x, match):
+    torch.manual_seed(0)
+    m = model().double().eval()
+    xs = torch.randn(*x, dtype=torch.float64)
+    ys = torch.randint(0, 3, (x[0],))
+    ctx, params = _ctx_of(m, xs, ys)
+
+    assert not KFAC.supports(lk.Categorical(), ctx.caps, params)
+    assert KFAC.supports(lk.Categorical(), ctx.caps, {"head.weight": params["head.weight"]})
+
+    with pytest.raises(lk.CapabilityError, match=match):
+        KFAC().init(params, ctx)
+
+    with pytest.raises(lk.CapabilityError, match=match):
+        lk.laplace(m, [(xs, ys)], lk.Categorical(), subset=lk.subsets.all, hessian_approx=KFAC())
+
+
+class _Encoder(nn.Module):
+    """A `TransformerEncoderLayer` on `[T, N, D]` (`batch_first=False`), a head on the mean."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.TransformerEncoderLayer(64, 2, 128, dropout=0.0)
+        self.head = nn.Linear(64, 50)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(self.enc(x.transpose(0, 1)).mean(0))
+
+
+@pytest.mark.parametrize("n", [4, 5])
+def test_default_fits_a_sequence_first_encoder_without_kfac_on_it(n):
+    """The default fits where 1.4 did: no KFAC on a layer hessiankit refuses."""
+
+    torch.manual_seed(0)
+    m = _Encoder().eval()
+    x, y = torch.randn(n, 8, 64), torch.randint(0, 50, (n,))
+    post = lk.laplace(m, [(x, y)], lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+    kinds = {b: type(o) for b, o in post.curvature.blocks.items()}
+
+    assert kinds["enc.linear1"] is kinds["enc.linear2"] is core.Diag
+
+    linears = lk.subsets.named("enc.linear1.*", "enc.linear2.*")
+
+    with pytest.raises(lk.CapabilityError, match=r"'enc.linear1' doesn't see"):
+        lk.laplace(m, [(x, y)], lk.Categorical(), subset=linears, hessian_approx=KFAC())
+
+
+def test_default_fits_a_shared_layer_without_kfac_on_it():
+    torch.manual_seed(0)
+    m = _BigShared().eval()
+    x, y = torch.randn(8, 100), torch.randint(0, 50, (8,))
+    post = lk.laplace(m, [(x, y)], lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+
+    assert isinstance(post.curvature.blocks["head"], core.KronEigenbasis)
+    assert not isinstance(post.curvature.blocks["enc"], core.KronEigenbasis)
+
+
+class _BigShared(nn.Module):
+    """One 100 x 100 Linear applied twice (above `DENSE_MAX_PARAMS`), then a head."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(100, 100)
+        self.head = nn.Linear(100, 50)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.enc(torch.tanh(self.enc(x)))))
+
+
+def test_unrecorded_rows_keep_today_for_explicit_kfac():
+    """Capabilities without the call and row counts (a 1.4 file): explicit KFAC still takes
+    a pair model's rows as found on each batch."""
+
+    _, ctx, params, x, y = _pairs(stacked=True)
+    old = dataclasses.replace(ctx, caps=lk.replace(ctx.caps, hooked_calls={}, hooked_rows={}))
+    got = fold(KFAC(), params, old, [Batch(x, y)])
+    want = fold(KFAC(), params, ctx, [Batch(x, y)])
+
+    for b in want.a:
+        torch.testing.assert_close(got.a[b], want.a[b], rtol=0, atol=0)
 
 
 # --- form and input_positions -----------------------------------------------------------

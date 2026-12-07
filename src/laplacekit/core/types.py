@@ -270,8 +270,9 @@ class Capabilities:
         hooked_rows: Rows per example of each module in `hooked_types`, at its first call:
             the first dim of its input over the outputs' batch size. 1 for most models; 2
             for a model that runs both sides of a pair through one call, stacked on dim 0.
-            Not recorded when the outputs are not one tensor, or the rows are not a
-            multiple of the examples.
+            Not recorded when the outputs are not one tensor, the rows are not a multiple
+            of the examples, or a forward on one example gives another number (a layer on
+            `[T, N, D]`, sequence first, whose `T` happens to be a multiple of `N`).
         output_positions: Positions per example of the outputs: the entries of f without
             the likelihood's event axes (`HasEventAxes`), divided by the examples. `None`
             when not probed, when the likelihood doesn't give its event axes, or when the

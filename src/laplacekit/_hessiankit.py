@@ -18,6 +18,7 @@ from torch import Tensor, nn
 
 from laplacekit.core import (
     Batch,
+    Capabilities,
     CapabilityError,
     FitContext,
     HasEventAxes,
@@ -37,6 +38,50 @@ from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
 Kind = Literal["exact", "mc", "empirical"]
 
 
+def layer_refusal(block: str, caps: Capabilities, *, rows: bool) -> str | None:
+    """Why the probe says hessiankit can't take the layer `block`, or None.
+
+    hessiankit takes a layer called once per forward, on one row per example on dim 0 of
+    its input, or with `rows`, on a fixed number of rows per example (see `_Rows`). A layer
+    the probe didn't count (`caps.hooked_calls`, empty in capabilities saved by 1.4)
+    refuses nothing here; `counted` tells it apart.
+    """
+
+    calls = caps.hooked_calls.get(block)
+
+    if calls is None:
+        return None
+
+    if calls != 1:
+        return (
+            f"layer {block!r} runs {calls} times in the forward pass (a shared layer, say), "
+            "and the hooks need one call per forward"
+        )
+
+    k = caps.hooked_rows.get(block)
+
+    if k is None:
+        return (
+            f"layer {block!r} doesn't see the examples on dim 0 of its input, a fixed number "
+            "of rows each (a layer on [T, N, D], sequence first, say)"
+        )
+
+    if k != 1 and not rows:
+        return f"layer {block!r} sees {k} rows per example on dim 0 of its input"
+
+    return None
+
+
+def counted(block: str, caps: Capabilities) -> bool:
+    """Whether the probe counted the calls of the layer `block`, so `layer_refusal` knows.
+
+    Capabilities saved by 1.4 don't, and hessiankit may still refuse such a layer at the
+    first batch.
+    """
+
+    return block in caps.hooked_calls
+
+
 @dataclass(frozen=True)
 class _Rows:
     """A built-in layer rule that also takes several rows per example on dim 0.
@@ -48,6 +93,10 @@ class _Rows:
     which example when every example weighs the same, so the rows are grouped in order.
     Per-example weights and masks do depend on it, so a layer with several rows per
     example refuses them.
+
+    k is the probe's (`expected`, from `Capabilities.hooked_rows`); a batch on which the
+    layer sees another number is refused. A layer the probe didn't record takes k from
+    each batch.
     """
 
     inner: hk.LayerRule
@@ -55,19 +104,33 @@ class _Rows:
     plain: bool
     batch: dict[str, int]
     rows: dict[str, int]
+    expected: Mapping[str, int]
 
     def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
         self.inner.check(module, x, name)
         n = self.batch["n"]
+        k = self.expected.get(name)
 
-        if x.shape[0] == n or x.shape[0] % n != 0:
+        if k is None:
+            if x.shape[0] == n or x.shape[0] % n != 0:
+                return
+
+            k = x.shape[0] // n
+        elif x.shape[0] != k * n:
+            raise CapabilityError(
+                f"{self.what}: layer {name!r} sees {x.shape[0]} rows for {n} examples, but "
+                f"the probe found {k} per example; a layer must see the same number of rows "
+                "per example on every batch"
+            )
+
+        if k == 1:
             return
 
-        self.rows[name] = x.shape[0] // n
+        self.rows[name] = k
 
         if not self.plain:
             raise CapabilityError(
-                f"{self.what}: layer {name!r} sees {x.shape[0] // n} rows per example "
+                f"{self.what}: layer {name!r} sees {k} rows per example "
                 f"({x.shape[0]} rows for {n} examples), and per-example weights or masks "
                 "need to know which rows belong to which example; fit without them"
             )
@@ -160,7 +223,8 @@ def run(
         diagonal: Compute the exact GGN diagonal.
         kfac: Compute the Kronecker factors in this form, with one `G` for a grouped
             convolution, as Curvlinops 3.0.1 does. With `"expand"` (and no diagonal), a
-            Linear or Conv2d layer may see k rows per example on dim 0. With `"reduce"`,
+            Linear or Conv2d layer may see k rows per example on dim 0, k as the probe
+            found (`Capabilities.hooked_rows`). With `"reduce"`,
             a layer whose output gradients cancel over its positions gets a
             `HessiankitWarning`, as from `hk.kfac(form="reduce")`.
         output_mask: The output mask with size 1 on each event axis, and the event axes.
@@ -204,7 +268,7 @@ def run(
     if kfac == "expand" and not diagonal:
         plain = batch.weights is None and output_mask is None
         own_rules = {
-            t: _Rows(rule, what, plain, batch_size, rows)
+            t: _Rows(rule, what, plain, batch_size, rows, ctx.caps.hooked_rows)
             for t, rule in ((nn.Linear, hk.LinearRule()), (nn.Conv2d, hk.Conv2dRule()))
         }
         rules = {**hk.DEFAULT_RULES, **own_rules}

@@ -310,7 +310,8 @@ def probe(
     through the likelihood's `log_prob` when the batch has targets, else through the sum
     of the outputs. The double VJP must also agree with the plain one, which catches a
     backward that silently returns zeros when differentiated. The order pass runs once
-    under `no_grad`.
+    under `no_grad`. When a layer sees several rows per example there, one more forward
+    under `no_grad` on the first example checks that the number holds.
 
     With a module, a connectivity pass records which parameters the outputs depend on
     (`connected`). It runs one forward with gradients on detached views of every module
@@ -506,6 +507,9 @@ def _order_pass(
         failures["event_size"] = _failure(e)
         found.event_size = found.output_positions = None
 
+    if module is not None and n > 1 and any(k > 1 for k in found.rows.values()):
+        found.rows = _rows_on_one(model, module, params, inputs, found.rows)
+
     return found
 
 
@@ -522,6 +526,49 @@ def _rows(inputs: Mapping[str, int], f: PyTree) -> dict[str, int]:
     n = f.shape[0]
 
     return {name: r // n for name, r in inputs.items() if r > 0 and r % n == 0}
+
+
+def _rows_on_one(
+    model: ModelFn, module: nn.Module, params: Params, inputs: PyTree, rows: Mapping[str, int]
+) -> dict[str, int]:
+    """`rows` without the layers that see another number of rows for one example.
+
+    A layer on `[T, N, D]` (sequence first) sees `T / N` rows per example when `N`
+    divides `T`, which changes with `N`. One forward under `no_grad` on the first example
+    keeps only the layers whose rows don't. A failing forward keeps none with several.
+    """
+
+    seen: dict[str, int] = {}
+    handles: list[RemovableHandle] = []
+    several = {name for name, k in rows.items() if k > 1}
+
+    for name, mod in module.named_modules():
+        if name not in several:
+            continue
+
+        def hook(
+            m: nn.Module,
+            args: tuple[object, ...],
+            kwargs: dict[str, object],
+            name: str = name,
+        ) -> None:
+            x = _first_input(args, kwargs)
+
+            if name not in seen and x is not None and x.ndim > 0:
+                seen[name] = x.shape[0]
+
+        handles.append(mod.register_forward_pre_hook(hook, with_kwargs=True))
+
+    try:
+        with torch.no_grad():
+            model(params, tree_map(partial(_first, n=1), inputs))
+    except Exception:  # noqa: BLE001
+        seen.clear()
+    finally:
+        for h in handles:
+            h.remove()
+
+    return {name: k for name, k in rows.items() if k == 1 or seen.get(name) == k}
 
 
 def _output_positions(lik: LikelihoodTree, f: PyTree) -> int | None:

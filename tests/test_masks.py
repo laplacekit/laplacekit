@@ -414,9 +414,19 @@ def test_default_skips_kfac_for_a_masked_likelihood():
     from laplacekit.kfac import KFAC
 
     params = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
-    vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
+    vjp_only = Capabilities(
+        vjp=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
     big = Capabilities(
-        vjp=True, vmap=True, hooked_types={"fc": nn.Linear}, event_size=core.MAX_DENSE_EVENT + 1
+        vjp=True,
+        vmap=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+        event_size=core.MAX_DENSE_EVENT + 1,
     )
 
     assert default(params, vjp_only, likelihood=Categorical()).by_block(["fc"])["fc"] == KFAC()
@@ -905,7 +915,12 @@ def test_kfac_accepts_masks(lik):
     assert default(params, no_vmap, likelihood=lik).rules == {"*": KFAC()}
 
     # Without recorded positions it keeps the sampled diagonal.
-    vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
+    vjp_only = Capabilities(
+        vjp=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
     fc = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
 
     assert default(fc, vjp_only, likelihood=lik).by_block(["fc"])["fc"] == DiagGGN(fisher="mc")
@@ -953,7 +968,12 @@ def test_kfac_accepts_a_plain_categorical_with_any_class_axis():
 
 def test_default_skips_kfac_with_ignore_index():
     params = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
-    vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
+    vjp_only = Capabilities(
+        vjp=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
     lik = Categorical(ignore_index=255)
 
     assert default(params, vjp_only, likelihood=lik).by_block(["fc"])["fc"] == DiagGGN(fisher="mc")

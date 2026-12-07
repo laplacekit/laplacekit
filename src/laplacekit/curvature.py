@@ -1142,7 +1142,7 @@ def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
     if kind not in (nn.Linear, nn.Conv2d) or ndim is None:
         return False
 
-    if caps.hooked_calls.get(block) != 1 or caps.hooked_rows.get(block) != 1:
+    if not _hessiankit.counted(block, caps) or _hessiankit.layer_refusal(block, caps, rows=False):
         return False
 
     if (kind is nn.Linear and ndim < 2) or (kind is nn.Conv2d and ndim != 4):
@@ -2003,12 +2003,14 @@ def _choose(
     # refuses hook methods on every block once anything is selected, so none gets KFAC then.
     # For a likelihood that can mask, `supports` checks the layer's positions against the
     # output's; without them (a 1.4 file) KFAC would only find out at the first batch.
+    # So do a layer's calls and rows: KFAC checks them where the probe counted them.
     masked = likelihood is not None and _can_mask(likelihood)
     positions = caps.output_positions is not None and block in caps.hooked_positions
     kfac = (
         not weighted
         and not caps.selected
         and (positions or not masked)
+        and _hessiankit.counted(block, caps)
         and KFAC.supports(likelihood, caps, names)
         and block in caps.hooked
         and f"{block}.weight" in names
@@ -2063,10 +2065,12 @@ def default(
     draw, so a single draw is very noisy; it takes 32.
 
     KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
-    a parameter the outputs don't depend on, from `caps.connected`, or, for a likelihood
-    that can mask, a layer whose positions are neither the output's nor one), or the
-    batches carry per-example weights. With a likelihood that can mask, it is also skipped
-    when the probe didn't record the positions (`caps.hooked_positions`,
+    a parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
+    than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
+    for a likelihood that can mask, a layer whose positions are neither the output's nor
+    one), or the batches carry per-example weights. It is also skipped when the probe
+    didn't count the layer's calls (`caps.hooked_calls`, empty in a 1.4 file), and, with a
+    likelihood that can mask, when it didn't record the positions (`caps.hooked_positions`,
     `caps.output_positions`). It is skipped on every block once
     the probe recorded index selections (`caps.selected`), since `check` then refuses hook
     methods for the whole fit. KFAC also needs the layer's weight in the block, so a

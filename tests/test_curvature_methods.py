@@ -612,8 +612,18 @@ def test_default_groups_give_the_per_block_precision():
 
 
 def test_default_skips_kfac_for_a_bias_only_block():
-    hooked = Capabilities(vjp=True, vmap=True, hooked_types={"fc": nn.Linear})
-    no_vmap = Capabilities(hooked_types={"fc": nn.Linear})
+    hooked = Capabilities(
+        vjp=True,
+        vmap=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
+    no_vmap = Capabilities(
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
     bias = {"fc.bias": torch.zeros(DENSE_MAX_PARAMS + 1)}
 
     assert _chosen(bias, hooked) == {"fc": DiagGGN()}
@@ -665,6 +675,20 @@ def test_default_skips_kfac_when_kfac_cannot_fit(lik):
     assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher=fisher), "2": DiagGGN(fisher=fisher)}
     assert _chosen(params, caps, likelihood=Gaussian(sigma=1.0))["2"] == KFAC()
     assert _chosen(params, caps)["2"] == KFAC()  # no likelihood: as before
+
+
+def test_default_skips_kfac_where_calls_or_rows_are_unknown():
+    """Capabilities without the call or row counts (a 1.4 file): KFAC could only find out
+    at the first batch whether hessiankit takes the layer, so the default skips it."""
+
+    from laplacekit.kfac import KFAC
+
+    params, caps = _hooked_mlp()
+
+    assert _chosen(params, caps)["2"] == KFAC()
+
+    for missing in ({"hooked_calls": {}}, {"hooked_rows": {}}, {"hooked_rows": {"0": 1}}):
+        assert _chosen(params, lk.replace(caps, **missing))["2"] == DiagGGN()
 
 
 def _masked_choice(model: nn.Module, x: Tensor, y: Tensor, **replace):
@@ -860,6 +884,8 @@ def _big_event(event: int) -> Capabilities:
         vjp=True,
         vmap=True,
         hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
         event_size=event,
     )
 
@@ -886,7 +912,12 @@ def test_default_uses_sampled_methods_above_max_dense_event():
     }
 
     # vjp without vmap: neither exact method.
-    vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
+    vjp_only = Capabilities(
+        vjp=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
 
     assert _chosen(params, vjp_only) == {"fc": KFAC(), "emb": DiagGGN(fisher="mc")}
 
@@ -2485,7 +2516,14 @@ def test_default_skips_kfac_for_a_block_the_outputs_do_not_reach():
     params = {"fc.weight": torch.zeros(3, 2), "aux.weight": torch.zeros(1, 2)}
     hooked = {"fc": nn.Linear, "aux": nn.Linear}
     big = core.MAX_DENSE_EVENT + 1
-    caps = Capabilities(vjp=True, hooked_types=hooked, connected=frozenset({"fc.weight"}))
+    ones = dict.fromkeys(hooked, 1)
+    caps = Capabilities(
+        vjp=True,
+        hooked_types=hooked,
+        hooked_calls=ones,
+        hooked_rows=ones,
+        connected=frozenset({"fc.weight"}),
+    )
 
     assert _chosen(params, caps) == {"fc": KFAC(), "aux": DiagGGN(fisher="mc")}
 
