@@ -127,12 +127,17 @@ def laplace_lora(
         TypeError: `data` is a one-shot iterator, or as in `lk.laplace`.
     """
 
+    likelihood: lk.core.Likelihood
+
     if isinstance(task, CausalLM):
         fn = causal_lm(model)
+        prepare, likelihood = prepare_causal_lm, lk.Categorical(mask_fn=padding_mask)
     elif isinstance(task, SequenceClassification):
         fn = sequence_classification(model, attention=task.attention)
+        prepare, likelihood = prepare_sequence_classification, lk.Categorical()
     elif isinstance(task, SequenceRegression):
         fn = sequence_regression(model, attention=task.attention)
+        prepare, likelihood = prepare_sequence_regression, task.likelihood
     else:
         raise lk.StructureError(
             f"laplace_lora needs task=CausalLM(), SequenceClassification() or "
@@ -147,22 +152,14 @@ def laplace_lora(
             "requires_grad on the parameters to fit"
         )
 
-    if isinstance(task, CausalLM):
-        src = lk.data.from_loader(data, prepare=prepare_causal_lm, n_data=n_data)
-        likelihood: lk.core.Likelihood = lk.Categorical(mask_fn=padding_mask)
+    src = lk.data.from_loader(data, prepare=prepare, n_data=n_data)
 
+    if isinstance(task, CausalLM):
         # One method over all blocks: one backward per batch, not one per block.
         chosen = lk.DiagGGN(fisher="mc") if hessian_approx is None else hessian_approx
     else:
-        if isinstance(task, SequenceClassification):
-            src = lk.data.from_loader(data, prepare=prepare_sequence_classification, n_data=n_data)
-            likelihood = lk.Categorical()
-            first = _check_classifier(fn, src)
-        else:
-            src = lk.data.from_loader(data, prepare=prepare_sequence_regression, n_data=n_data)
-            likelihood = task.likelihood
-            first = _check_regressor(fn, src)
-
+        check = _check_classifier if isinstance(task, SequenceClassification) else _check_regressor
+        first = check(fn, src)
         chosen = (
             _sequence_default(fn, likelihood, first) if hessian_approx is None else hessian_approx
         )
