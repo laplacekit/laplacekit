@@ -24,11 +24,24 @@ from laplacekit.core import (
     static,
 )
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
-from laplacekit.predictive import MC, Linearized, Probit, WeightSamples, _average, _per_position
+from laplacekit.predictive import (
+    MC,
+    Linearized,
+    Probit,
+    WeightSamples,
+    _average_draws,
+    _per_position,
+)
 from laplacekit.priors import Isotropic
 
 C, D, N = 3, 4, 5
 F64 = torch.float64
+
+
+def _average(lik: core.Likelihood, f: Tensor) -> Distribution:
+    """The predictive from draws `f` [S, N, ...], all given at once."""
+
+    return _average_draws(lik, lambda k: iter(f.split(k)), f.shape[0])
 
 
 CAPS = Capabilities(vjp=True, vmap=True)
@@ -2627,7 +2640,7 @@ def test_mc_link_draws_through_a_covariance_subclass_sample(kind: str) -> None:
 def test_moments_accumulator_dtype(device: str) -> None:
     """float64 sums, except on MPS, which has no float64: float32 there, for any draws."""
 
-    got = lk.predictive._accumulator_dtype(torch.device(device))
+    got = lk.predictive.wide_dtype(torch.device(device))
 
     assert got == (torch.float32 if device == "mps" else torch.float64)
 
@@ -2649,7 +2662,7 @@ def test_moments_sum_in_the_accumulator_dtype(monkeypatch) -> None:
 
             return out
 
-    monkeypatch.setattr(lk.predictive, "_accumulator_dtype", lambda device: torch.float32)
+    monkeypatch.setattr(lk.predictive, "wide_dtype", lambda device: torch.float32)
 
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         f = torch.randn(13, N, 2).to(dtype)
