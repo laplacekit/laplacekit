@@ -1409,8 +1409,8 @@ def test_has_versions_guards_plugin_posteriors() -> None:
 
 def test_dense_predict_time() -> None:
     """`lk.predict` on a 2,701-weight dense posterior at 400 inputs: 26 s with one
-    vmapped solve per vector, 0.15 s batched. The bound of 1 s leaves room for a loaded
-    machine and still catches the per-vector path."""
+    vmapped solve per vector, 0.15 s batched. The bound of 5 s leaves room for a loaded
+    machine or a single-threaded xdist worker and still catches the per-vector path."""
 
     torch.manual_seed(0)
     module = nn.Sequential(
@@ -1435,4 +1435,4 @@ def test_dense_predict_time() -> None:
     elapsed = time.perf_counter() - start
 
     assert pred.stddev.shape == (400, 1)
-    assert elapsed < 1.0, f"dense predict took {elapsed:.2f} s"
+    assert elapsed < 5.0, f"dense predict took {elapsed:.2f} s"
