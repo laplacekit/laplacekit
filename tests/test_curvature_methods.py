@@ -650,15 +650,7 @@ def _hooked_mlp():
     return params, caps
 
 
-@pytest.mark.parametrize(
-    "lik",
-    [
-        _Custom(),
-        Categorical(ignore_index=255),
-        None,
-    ],
-    ids=["custom", "ignore-index", "weighted"],
-)
+@pytest.mark.parametrize("lik", [_Custom(), None], ids=["custom", "weighted"])
 def test_default_skips_kfac_when_kfac_cannot_fit(lik):
     from laplacekit.kfac import KFAC
 
@@ -673,6 +665,106 @@ def test_default_skips_kfac_when_kfac_cannot_fit(lik):
     assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher=fisher), "2": DiagGGN(fisher=fisher)}
     assert _chosen(params, caps, likelihood=Gaussian(sigma=1.0))["2"] == KFAC()
     assert _chosen(params, caps)["2"] == KFAC()  # no likelihood: as before
+
+
+def _masked_choice(model: nn.Module, x: Tensor, y: Tensor, **replace):
+    """The default's method per block for `Categorical(class_dim=1, ignore_index=255)` with
+    vjp but no vmap (so no `DenseGGN`), on capabilities probed from `model`."""
+
+    lik = Categorical(class_dim=1, ignore_index=255)
+    model = model.double().eval()
+    caps = core.probe(ModelFn.from_module(model), lik, Batch(x, y))
+    caps = lk.replace(caps, vmap=False, **replace)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+
+    return caps, _chosen(params, caps, likelihood=lik)
+
+
+def _segmenter() -> tuple[nn.Module, Tensor, Tensor]:
+    """A 3x3 convolution on 4x4 images, then a stride-2 1x1 head: logits [N, 3, 2, 2]."""
+
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1, stride=2))
+    x = torch.randn(4, 2, 4, 4, dtype=torch.float64)
+    y = torch.randint(0, 3, (4, 2, 2))
+    y[0, 1, 1] = 255
+
+    return net, x, y
+
+
+def test_default_picks_kfac_for_a_masked_likelihood_where_positions_match():
+    from laplacekit.kfac import KFAC
+
+    # One position per layer and per output: a mask leaves examples out.
+    torch.manual_seed(0)
+    mlp = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 3))
+    x, y = torch.randn(4, 3, dtype=torch.float64), torch.tensor([0, 255, 2, 1])
+    caps, got = _masked_choice(mlp, x, y)
+
+    assert caps.output_positions == 1 and dict(caps.hooked_positions) == {"0": 1, "2": 1}
+    assert got == {"0": KFAC(), "2": KFAC()}
+
+    # The output's positions on every layer: a mask leaves positions out.
+    net = nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1))
+    x, y = torch.randn(4, 2, 3, 3, dtype=torch.float64), torch.randint(0, 3, (4, 3, 3))
+    caps, got = _masked_choice(net, x, y)
+
+    assert caps.output_positions == 9 and dict(caps.hooked_positions) == {"0": 9, "2": 9}
+    assert got == {"0": KFAC(), "2": KFAC()}
+
+    # Above MAX_DENSE_EVENT: the sampled KFAC.
+    _, got = _masked_choice(net, x, y, event_size=core.MAX_DENSE_EVENT + 1)
+
+    assert got == {"0": KFAC(fisher="mc"), "2": KFAC(fisher="mc")}
+
+
+def test_default_skips_kfac_for_a_masked_layer_whose_positions_differ():
+    """The layer before a stride-2 head has more positions than the output: it gets today's
+    method, and the head, with the output's positions, gets KFAC."""
+
+    from laplacekit.kfac import KFAC
+
+    caps, got = _masked_choice(*_segmenter())
+
+    assert caps.output_positions == 4 and dict(caps.hooked_positions) == {"0": 16, "2": 4}
+    assert got == {"0": DiagGGN(fisher="mc"), "2": KFAC()}
+
+
+def test_default_skips_kfac_for_a_masked_likelihood_with_unknown_positions():
+    """Capabilities without positions (a 1.4 file): today's choice, since KFAC would only
+    find out at the batch whether the mask reaches each layer."""
+
+    _, got = _masked_choice(*_segmenter(), hooked_positions={}, output_positions=None)
+
+    assert got == {"0": DiagGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
+
+    # Either one missing is enough.
+    _, got = _masked_choice(*_segmenter(), output_positions=None)
+
+    assert got == {"0": DiagGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
+
+    _, got = _masked_choice(*_segmenter(), hooked_positions={"0": 16})
+
+    assert got["2"] == DiagGGN(fisher="mc")
+
+
+def test_default_skips_kfac_for_a_weighted_masked_fit():
+    """Weighted fits keep today's choice, masked or not, even where positions match."""
+
+    net, x, y = _segmenter()
+    lik = Categorical(class_dim=1, ignore_index=255)
+    net = net.double().eval()
+    caps = lk.replace(core.probe(ModelFn.from_module(net), lik, Batch(x, y)), vmap=False)
+    params = {k: v.detach() for k, v in net.named_parameters()}
+
+    assert _chosen(params, caps, likelihood=lik, weighted=True) == {
+        "0": DiagGGN(fisher="mc"),
+        "2": DiagGGN(fisher="mc"),
+    }
+    assert _chosen(params, caps, likelihood=Categorical(class_dim=1), weighted=True) == {
+        "0": DiagGGN(fisher="mc"),
+        "2": DiagGGN(fisher="mc"),
+    }
 
 
 def test_kfac_supports_is_what_init_checks():

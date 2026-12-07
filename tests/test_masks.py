@@ -898,7 +898,13 @@ def test_kfac_accepts_masks(lik):
     assert KFAC.supports(lik) and KFAC.supports(lik, caps, params)
     KFAC().init(params, FitContext(fn, lik, Layout.by_module(params), caps))
 
-    # The default doesn't pick KFAC for a likelihood that can mask.
+    # The default picks KFAC where the probe recorded each layer's positions: one each here.
+    no_vmap = core.replace(caps, vmap=False)
+
+    assert caps.output_positions == 1 and dict(caps.hooked_positions) == {"0": 1, "2": 1}
+    assert default(params, no_vmap, likelihood=lik).rules == {"*": KFAC()}
+
+    # Without recorded positions it keeps the sampled diagonal.
     vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
     fc = {"fc.weight": torch.zeros(3, 2), "fc.bias": torch.zeros(3)}
 

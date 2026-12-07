@@ -388,13 +388,14 @@ def test_segformer_kfac_on_the_classifier():
 
 
 def test_segformer_kfac_with_void_pixels():
-    """A core whose KFAC masks fits with void pixels; an older one names the GGNs that can."""
+    """A core whose KFAC masks fits with void pixels as if they weren't there; an older one
+    names the GGNs that can."""
 
     model = tiny_segformer()
     lik = lk.Categorical(class_dim=1, ignore_index=VOID)
-    data = lk.data.from_loader(
-        [raw_batch(2, 32, seed=4)], prepare=prepare_semantic_segmentation(model)
-    )
+    raw = [raw_batch(2, 32, seed=4), raw_batch(3, 32, seed=5)]
+    prepare = prepare_semantic_segmentation(model)
+    data = lk.data.from_loader(raw, prepare=prepare)
     fn = semantic_segmentation(model)
     fit = partial(lk.laplace, fn, data, lik, hessian_approx=lk.KFAC(), hyper_tuner=None)
 
@@ -405,8 +406,61 @@ def test_segformer_kfac_with_void_pixels():
         return
 
     post = fit()
+    head = model.decode_head.classifier
 
     assert set(post.mean) == {"decode_head.classifier.weight", "decode_head.classifier.bias"}
+
+    # The reference: the 1x1-conv classifier alone, fed each example's kept pixels in a row.
+    features = []
+    handle = head.register_forward_pre_hook(lambda _, args: features.append(args[0]))
+    kept = []
+
+    with torch.no_grad():
+        for r in raw:
+            batch = prepare(r, None)
+            features.clear()
+            fn(dict(model.named_parameters()), batch.inputs)
+
+            for phi, y in zip(features[0], batch.targets, strict=True):
+                keep = y != VOID
+                kept.append(lk.Batch(phi[:, keep][None, :, None], y[keep][None, None]))
+
+    handle.remove()
+
+    # Each batch has one 4x4 void block on a 32x32 map: one void pixel of the 8x8 logits.
+    assert sum(b.targets.numel() for b in kept) == 5 * 8 * 8 - 2
+
+    want = lk.laplace(
+        nn.Sequential(head),
+        kept,
+        lk.Categorical(class_dim=1),
+        hessian_approx=lk.KFAC(),
+        hyper_tuner=None,
+    )
+    got_var, want_var = post.variance, want.variance
+
+    for name in ("weight", "bias"):
+        torch.testing.assert_close(
+            got_var[f"decode_head.classifier.{name}"], want_var[f"0.{name}"], rtol=1e-4, atol=1e-6
+        )
+
+    torch.testing.assert_close(post.log_marglik(), want.log_marglik(), rtol=1e-4, atol=1e-4)
+
+    # Counting the void pixels as class 0 changes the fit.
+    for r in raw:
+        r["labels"] = r["labels"].masked_fill(r["labels"] == VOID, 0)
+
+    counted = lk.laplace(
+        fn,
+        lk.data.from_loader(raw, prepare=prepare),
+        lk.Categorical(class_dim=1),
+        hessian_approx=lk.KFAC(),
+        hyper_tuner=None,
+    )
+
+    assert not torch.allclose(
+        counted.variance["decode_head.classifier.weight"], got_var["decode_head.classifier.weight"]
+    )
 
 
 def test_void_pixels_change_nothing():

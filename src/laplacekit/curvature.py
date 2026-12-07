@@ -2001,11 +2001,14 @@ def _choose(
     names = layout.blocks[block]
     # KFAC needs the layer's weight; a bias-only block goes to the next rule. `check`
     # refuses hook methods on every block once anything is selected, so none gets KFAC then.
-    # KFAC fits masked likelihoods, but the default doesn't pick it for them yet.
+    # For a likelihood that can mask, `supports` checks the layer's positions against the
+    # output's; without them (a 1.4 file) KFAC would only find out at the first batch.
+    masked = likelihood is not None and _can_mask(likelihood)
+    positions = caps.output_positions is not None and block in caps.hooked_positions
     kfac = (
         not weighted
         and not caps.selected
-        and (likelihood is None or not _can_mask(likelihood))
+        and (positions or not masked)
         and KFAC.supports(likelihood, caps, names)
         and block in caps.hooked
         and f"{block}.weight" in names
@@ -2060,8 +2063,11 @@ def default(
     draw, so a single draw is very noisy; it takes 32.
 
     KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
-    or a parameter the outputs don't depend on, from `caps.connected`), the likelihood can
-    mask, or the batches carry per-example weights. It is skipped on every block once
+    a parameter the outputs don't depend on, from `caps.connected`, or, for a likelihood
+    that can mask, a layer whose positions are neither the output's nor one), or the
+    batches carry per-example weights. With a likelihood that can mask, it is also skipped
+    when the probe didn't record the positions (`caps.hooked_positions`,
+    `caps.output_positions`). It is skipped on every block once
     the probe recorded index selections (`caps.selected`), since `check` then refuses hook
     methods for the whole fit. KFAC also needs the layer's weight in the block, so a
     bias-only block goes to the next method.
