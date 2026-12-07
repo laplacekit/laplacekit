@@ -84,14 +84,49 @@ def added_static(**kwargs: Any) -> Any:
     return dataclasses.field(metadata={_STATIC: True, _LOADS_DEFAULT: True}, **kwargs)
 
 
+@overload
+def added_leaf(*, default: T) -> T: ...
+
+
+@overload
+def added_leaf(*, default_factory: Callable[[], T]) -> T: ...
+
+
+def added_leaf(**kwargs: Any) -> Any:
+    """Mark a leaf field that a class gains after files with it were saved.
+
+    The counterpart of `added_static` for a field that is a pytree leaf, such as a tensor.
+    A file saved before the field existed lacks it, and `lk.load` gives the field its
+    default, so the default must keep the behaviour from before the field existed. `None`
+    is a common choice: the class then reads `None` as "an old file" and falls back to
+    what it did before.
+
+    ```python
+    @lk.core.pytree
+    class MyStat:
+        total: Tensor
+        # Added later. None means a file from before, where kept equals total.
+        kept: Tensor | None = lk.core.added_leaf(default=None)
+    ```
+
+    Args:
+        **kwargs: `default` or `default_factory`, passed to `dataclasses.field`.
+
+    Returns:
+        A dataclass field.
+    """
+
+    return dataclasses.field(metadata={_LOADS_DEFAULT: True}, **kwargs)
+
+
 def loads_default(f: dataclasses.Field[Any]) -> bool:
-    """Whether `lk.load` fills `f` with its default when a file lacks it (`added_static`)."""
+    """Whether `lk.load` fills `f` with its default when a file lacks it (an added field)."""
 
     return bool(f.metadata.get(_LOADS_DEFAULT, False))
 
 
 @dataclass_transform(
-    frozen_default=True, field_specifiers=(dataclasses.field, static, added_static)
+    frozen_default=True, field_specifiers=(dataclasses.field, static, added_static, added_leaf)
 )
 def pytree(cls: C) -> C:
     """Make `cls` a frozen dataclass registered as a torch pytree node.

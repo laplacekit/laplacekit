@@ -19,6 +19,7 @@ from laplacekit.core import (
     ModelFn,
     Selection,
     StructureError,
+    added_leaf,
     added_static,
 )
 
@@ -283,6 +284,31 @@ def test_load_fills_a_field_marked_as_added() -> None:
     spec = {"class": f"{__name__}:_Defaulted", "fields": {"n": 2, "k": 1}}
 
     assert lk.load(_forged(spec), _mlp()) == _Defaulted(2, k=1)
+
+
+def test_load_fills_a_leaf_marked_as_added() -> None:
+    """An `added_leaf` field is a pytree leaf, and a file without it loads its default."""
+
+    now = _Scaled(torch.ones(2), torch.tensor(3.0))
+
+    assert len(lk.core.tree_leaves(now)) == 2
+    assert lk.load(_saved(now), _mlp()).scale == 3.0
+
+    blob = torch.load(_saved(now), weights_only=True)
+    del blob["spec"]["fields"]["scale"]
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+    loaded = lk.load(old, _mlp())
+
+    assert loaded.scale is None
+    torch.testing.assert_close(loaded.x, torch.ones(2))
+
+
+@lk.core.pytree
+class _Scaled:
+    x: torch.Tensor
+    scale: torch.Tensor | None = added_leaf(default=None)
 
 
 @lk.core.pytree

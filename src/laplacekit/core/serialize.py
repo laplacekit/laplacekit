@@ -456,7 +456,7 @@ class _Reader:
         return fn
 
     def _object(self, key: str, fields: Any, depth: int) -> Any:
-        """Rebuild `key` field by field; an `added_static` field the file lacks gets its default."""
+        """Rebuild `key` field by field; an added field the file lacks gets its default."""
 
         cls = self._class(key)
         declared = {f.name: f for f in dataclasses.fields(cast(Any, cls))}

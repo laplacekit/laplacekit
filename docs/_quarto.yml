@@ -475,6 +475,7 @@ quartodoc:
         - core.pytree
         - core.static
         - core.added_static
+        - core.added_leaf
         - core.as_pytree
         - core.hyperparameters
         - core.HasPrior

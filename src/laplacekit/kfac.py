@@ -30,6 +30,7 @@ from laplacekit.core import (
     Params,
     Requirements,
     StructureError,
+    added_leaf,
     added_static,
     check_likelihood,
     position_mask,
@@ -56,28 +57,41 @@ the empirical Fisher, from the batch's own targets."""
 
 @pytree
 class KronStat:
-    r"""Per-block sums of the input factor `a` and gradient factor `g`, and the example count.
+    r"""Per-block sums of the input factor `a` and gradient factor `g`, and the weights.
 
-    After $N$ examples, `a` holds $N A$ and `g` holds $N G$ per block, for the factors
-    $A$ and $G$ of `KFAC`.
+    `weight` is the weight of every example, as in the other methods, so a fit's `n_data`
+    counts every example. `kept` is the weight of the examples with a position the
+    likelihood's mask keeps; the others add nothing to `a` and `g`. After examples of
+    weight $W$, $W'$ of them kept, `a` holds $W' A$ and `g` holds $W' G$ per block, for the
+    factors $A$ and $G$ of `KFAC`.
 
     Args:
         a: The input factor's sum per block, `[in (+1), in (+1)]`.
         g: The gradient factor's sum per block, `[out, out]`.
-        weight: The example count $N$, 0-dim.
+        weight: The weight of every example $W$, 0-dim.
         shapes: Per block, `(name, has_bias, weight_shape)`, for `finalize`.
+        kept: The weight of the kept examples $W'$, 0-dim. `None` in a file saved before
+            it existed, when KFAC had no masks: then it is `weight`.
     """
 
     a: Mapping[str, Tensor]
     g: Mapping[str, Tensor]
     weight: Tensor
     shapes: tuple[tuple[str, bool, tuple[int, ...]], ...] = static()
+    # Added after 1.4: files saved before load None (no masks, so kept is the weight).
+    kept: Tensor | None = added_leaf(default=None)
 
     @property
     def total_weight(self) -> Tensor:
-        """The example count."""
+        """The weight of every example."""
 
         return self.weight
+
+    @property
+    def kept_weight(self) -> Tensor:
+        """The weight of the kept examples: `kept`, or `weight` for an old file."""
+
+        return self.weight if self.kept is None else self.kept
 
     def __add__(self, other: Self, /) -> Self:
         return type(self)(
@@ -85,16 +99,18 @@ class KronStat:
             {k: v + other.g[k] for k, v in self.g.items()},
             self.weight + other.weight,
             self.shapes,
+            self.kept_weight + other.kept_weight,
         )
 
     def scaled(self, s: Tensor, /) -> Self:
-        """Both sums and the count, times `s`."""
+        """Both sums and both weights, times `s`."""
 
         return type(self)(
             {k: s * v for k, v in self.a.items()},
             {k: s * v for k, v in self.g.items()},
             s * self.weight,
             self.shapes,
+            s * self.kept_weight,
         )
 
 
@@ -311,7 +327,9 @@ class KFAC:
     pixels weren't there. Layers with one position per example (a classifier's
     `Linear`) leave out the examples with no position left. Masks don't reach other layers,
     such as a strided convolution before the head, so KFAC refuses them
-    (`supports`, from the probe's `hooked_positions`).
+    (`supports`, from the probe's `hooked_positions`). An example with no position left
+    still counts, with zero curvature, as in the other methods: $A$ and $G$ average over
+    the kept examples of weight $W'$, and the block is $\frac{W'}{W} \, G \otimes A$.
 
     The empirical Fisher needs targets and can't apply a late $\sigma$, so it takes
     a fixed $\sigma$ such as `Gaussian(sigma=0.1)`, but not `Gaussian()`, which learns it.
@@ -534,7 +552,9 @@ class KFAC:
             a[b] = torch.zeros(d_in, d_in, dtype=dtype, device=p.device)
             g[b] = torch.zeros(w_shape[0], w_shape[0], dtype=dtype, device=p.device)
 
-        return KronStat(a, g, torch.zeros((), dtype=dtype, device=p.device), shapes)
+        zero = torch.zeros((), dtype=dtype, device=p.device)
+
+        return KronStat(a, g, zero, shapes, zero)
 
     def update(
         self,
@@ -643,14 +663,22 @@ class KFAC:
             a[b] = stat.a[b] + la.to(dtype)
             g[b] = stat.g[b] + layer.g.to(dtype)
 
-        return KronStat(a, g, stat.weight + total.to(dtype), stat.shapes)
+        if batch.weights is None:
+            every = torch.tensor(float(batch.size), dtype=dtype, device=stat.weight.device)
+        else:
+            every = batch.weights.detach().sum().to(dtype=dtype, device=stat.weight.device)
+
+        return KronStat(a, g, stat.weight + every, stat.shapes, stat.kept_weight + total.to(dtype))
 
     def finalize(self, stat: KronStat, /) -> BlockDiag[KronEigenbasis]:
         r"""$G \otimes A$ per block, as a `KronEigenbasis`.
 
         It holds the eigenvectors of $A$ and $G$ and the eigenvalues
-        $\lambda_G \lambda_A^\top$, with each factor's negative eigenvalues (round-off)
-        clamped to zero. The Kronecker factors are kept in `factors`, with count 1.
+        $c \, \lambda_G \lambda_A^\top$, with each factor's negative eigenvalues (round-off)
+        clamped to zero. $A$ and $G$ are averages over the kept examples, and
+        $c = W' / W$ is the kept examples' share of the weight (1 without a mask), so
+        masked examples count as examples with zero curvature, as in the other methods.
+        The Kronecker factors are kept in `factors`, with count $c$.
 
         Args:
             stat: The statistic over all the data, after `all_reduce`.
@@ -664,13 +692,17 @@ class KFAC:
             raise ValueError("cannot finalize: total weight is zero")
 
         blocks: dict[str, KronEigenbasis] = {}
+        # With every example masked, the sums are zero: so are the factors and the count.
+        kept = stat.kept_weight
+        per = torch.where(kept == 0, torch.ones_like(kept), kept)
+        count = kept / stat.weight
 
         for b, has_bias, w_shape in stat.shapes:
-            la, qa = _eigh(stat.a[b] / stat.weight)
-            lg, qg = _eigh(stat.g[b] / stat.weight)
-            count = torch.ones((), dtype=la.dtype, device=la.device)
+            la, qa = _eigh(stat.a[b] / per)
+            lg, qg = _eigh(stat.g[b] / per)
+            c = count.to(la.dtype)
             blocks[b] = KronEigenbasis(
-                qa, qg, torch.outer(lg, la), has_bias, w_shape, (la, lg, count)
+                qa, qg, c * torch.outer(lg, la), has_bias, w_shape, (la, lg, c)
             )
 
         return BlockDiag(blocks)

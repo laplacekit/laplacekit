@@ -931,7 +931,8 @@ def test_kfac_accepts_masks(lik):
 )
 @pytest.mark.parametrize("fisher", ["exact", "empirical"])
 def test_kfac_leaves_out_the_masked_examples_of_a_classifier(lik, void, fisher):
-    """One position per example: a masked example adds nothing, as if it weren't there."""
+    """One position per example: a masked example adds nothing to the factors, as if it
+    weren't there, but still counts in the weight."""
 
     from laplacekit.kfac import KFAC
 
@@ -950,7 +951,8 @@ def test_kfac_leaves_out_the_masked_examples_of_a_classifier(lik, void, fisher):
     got = stat(lik, Batch(x, torch.where(drop, void, y)))
     want = stat(Categorical(), Batch(x[~drop], y[~drop]))
 
-    assert float(got.weight) == float(want.weight) == 4.0
+    assert float(got.kept) == float(want.weight) == float(want.kept) == 4.0
+    assert float(got.weight) == 6.0
 
     for b in want.a:
         torch.testing.assert_close(got.a[b], want.a[b], rtol=1e-6, atol=1e-6)

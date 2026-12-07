@@ -819,8 +819,9 @@ def _void_removed(net, x, y, keep, fisher: str) -> KronStat:
 
 @pytest.mark.parametrize("fisher", ["exact", "mc", "empirical"])
 def test_masked_equals_unmasked_positions(fisher):
-    """Void pixels leave A, G, the per-example position count and the example count as if
-    they weren't there. MC draws differ in order, so only A and the count compare for it."""
+    """Void pixels leave A, G, the per-example position count and the kept examples' count
+    as if they weren't there; the all-void example still counts in the weight. MC draws
+    differ in order, so only A and the counts compare for it."""
 
     net, x, y, keep = _pixels()
     void = torch.where(keep, y, -1)
@@ -828,7 +829,8 @@ def test_masked_equals_unmasked_positions(fisher):
     got = _fold_stat(net, lik, [Batch(x[:2], void[:2]), Batch(x[2:], void[2:])], fisher)
     want = _void_removed(net, x, y, keep, fisher)
 
-    assert float(got.weight) == float(want.weight) == 3.0
+    assert float(got.kept) == float(want.weight) == 3.0
+    assert float(got.weight) == 4.0
 
     for b in want.a:
         torch.testing.assert_close(got.a[b], want.a[b], rtol=1e-10, atol=1e-12)
@@ -1134,6 +1136,134 @@ def test_1_4_kronstat_class_key_loads(without_curvlinops_module):
     torch.testing.assert_close(got.a["0"], stat.a["0"])
     torch.testing.assert_close(got.g["0"], stat.g["0"])
     torch.testing.assert_close(got.weight, stat.weight)
+
+
+def _without_kept(spec):
+    """`spec` with the `kept` field of every `KronStat` removed, as files saved before it."""
+
+    if isinstance(spec, dict):
+        out = {k: _without_kept(v) for k, v in spec.items()}
+
+        if str(out.get("class", "")).endswith(":KronStat"):
+            out["fields"] = {k: v for k, v in out["fields"].items() if k != "kept"}
+
+        return out
+
+    if isinstance(spec, (list, tuple)):
+        return type(spec)(_without_kept(v) for v in spec)
+
+    return spec
+
+
+def test_kronstat_without_kept_loads_and_finalizes_as_before():
+    """A statistic saved before `kept` existed has no masks: its kept weight is its weight."""
+
+    model, ctx, params, x, y = make("cat")
+    stat = fold(KFAC(), params, ctx, batches(x, y))
+
+    buf = io.BytesIO()
+    lk.save(stat, buf)
+    buf.seek(0)
+    blob = torch.load(buf, weights_only=True)
+    blob["spec"] = _without_kept(blob["spec"])
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+
+    loaded = lk.load(old, model)
+
+    assert type(loaded) is KronStat and loaded.kept is None
+    torch.testing.assert_close(stat.kept, stat.weight)
+
+    want, got = KFAC().finalize(stat), KFAC().finalize(loaded)
+    both = KFAC().finalize(loaded + stat)
+
+    for b in want.blocks:
+        torch.testing.assert_close(got.blocks[b].evals, want.blocks[b].evals, rtol=0, atol=0)
+        torch.testing.assert_close(both.blocks[b].evals, want.blocks[b].evals)
+
+        for f, w in zip(got.blocks[b].factors, want.blocks[b].factors, strict=True):
+            torch.testing.assert_close(f, w, rtol=0, atol=0)
+
+
+def _dense_of(op, n: int) -> Tensor:
+    eye = torch.eye(n, dtype=torch.float64)
+
+    return torch.stack([op.mv(e) for e in eye], dim=1)
+
+
+def test_masked_kfac_counts_every_example():
+    """One Linear, two examples, the second fully masked. KFAC of the one kept example is
+    exact, so KFAC equals the dense GGN averaged over both examples, and the fit's n_data
+    is 2, as DenseGGN's."""
+
+    torch.manual_seed(0)
+    lin = nn.Sequential(nn.Linear(4, 3)).double().eval()
+    lik = lk.Categorical(ignore_index=-100)
+    x, y = torch.randn(2, 4, dtype=torch.float64), torch.tensor([1, -100])
+    fn = ModelFn.from_module(lin)
+    params = {k: v.detach() for k, v in lin.named_parameters()}
+    ctx = FitContext(fn, lik, Layout.by_module(params), probe(fn, lik, Batch(x, y)))
+    stat = fold(KFAC(), params, ctx, [Batch(x, y)])
+
+    assert float(stat.weight) == 2.0 and float(stat.kept) == 1.0
+
+    dense = lk.DenseGGN()
+    want = dense.finalize(fold(dense, params, ctx, [Batch(x, y)])).blocks["0"].mat
+    got = _dense_of(KFAC().finalize(stat).blocks["0"], 15)
+
+    torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-12)
+
+    common = dict(subset=lk.subsets.all, hyper_tuner=None)
+    posts = [lk.laplace(lin, [(x, y)], lik, hessian_approx=m, **common) for m in (KFAC(), dense)]
+
+    assert float(posts[0].n_data) == float(posts[1].n_data) == 2.0
+
+
+class _TokenTagger(nn.Module):
+    """Tokens `[N, T, 3]` through a per-token Linear `enc` and a per-token head."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(3, 5)
+        self.head = nn.Linear(5, 4)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.enc(x)))
+
+
+@pytest.mark.parametrize("kfac_first", [True, False], ids=["kfac-first", "diag-first"])
+def test_mixed_fit_with_a_fully_masked_example_matches_each_method_alone(kfac_first):
+    """DiagGGN on one block and masked KFAC on the other, with one sequence fully masked:
+    each block gets what its method gives alone, both normalised by all three examples."""
+
+    torch.manual_seed(0)
+    model = _TokenTagger().double().eval()
+    lik = lk.Categorical(ignore_index=-100)
+    x = torch.randn(3, 5, 3, dtype=torch.float64)
+    y = torch.randint(0, 4, (3, 5))
+    y[2] = -100
+    y[0, 3:] = -100
+    rules = {("head",): KFAC(), ("enc",): lk.DiagGGN()}
+
+    if not kfac_first:
+        rules = dict(reversed(rules.items()))
+
+    common = dict(subset=lk.subsets.all, hyper_tuner=None)
+    mixed = lk.laplace(model, [(x, y)], lik, hessian_approx=core.per_block(rules), **common)
+    alone = {
+        "enc": lk.laplace(model, [(x, y)], lik, hessian_approx=lk.DiagGGN(), **common),
+        "head": lk.laplace(model, [(x, y)], lik, hessian_approx=KFAC(), **common),
+    }
+
+    assert float(mixed.n_data) == 3.0
+    assert all(float(p.n_data) == 3.0 for p in alone.values())
+
+    for b, n in (("enc", 20), ("head", 24)):
+        got = mixed.n_data * _dense_of(mixed.curvature.blocks[b], n)
+        want = alone[b].n_data * _dense_of(alone[b].curvature.blocks[b], n)
+
+        torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-12)
 
 
 class _PairScorer(nn.Module):
