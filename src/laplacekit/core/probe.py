@@ -1,5 +1,7 @@
 """Capability probe: run the model once and record what works."""
 
+import dataclasses
+import math
 import warnings
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -16,6 +18,7 @@ from laplacekit.core._pytree import tree_leaves, tree_map
 from laplacekit.core.curvature import wide_dtype
 from laplacekit.core.layout import ROOT_BLOCK
 from laplacekit.core.likelihoods import (
+    HasEventAxes,
     HasOutputCheck,
     LikelihoodTree,
     can_sample,
@@ -196,19 +199,52 @@ def _event_size(out: PyTree, n: int) -> int:
     return sum(t.numel() // n for t in tree_leaves(out))
 
 
-def _module_order(
-    module: nn.Module, run: Callable[[], object]
-) -> tuple[tuple[str, ...], dict[str, type[nn.Module]]]:
-    """Forward order of parameterized modules, and the types of Linear/Conv2d that fired.
+@dataclasses.dataclass
+class _Forward:
+    """What the order pass records: see the fields of the same names on `Capabilities`."""
+
+    order: tuple[str, ...] = ()
+    fired: dict[str, type[nn.Module]] = dataclasses.field(default_factory=dict)
+    calls: dict[str, int] = dataclasses.field(default_factory=dict)
+    ndim: dict[str, int] = dataclasses.field(default_factory=dict)
+    positions: dict[str, int] = dataclasses.field(default_factory=dict)
+    event_size: int | None = None
+    output_positions: int | None = None
+
+
+def _first_input(args: tuple[object, ...], kwargs: Mapping[str, object]) -> Tensor | None:
+    """The first tensor a module was called with, positional or by keyword."""
+
+    for x in (*args, *kwargs.values()):
+        if isinstance(x, Tensor):
+            return x
+
+    return None
+
+
+def _layer_positions(m: nn.Linear | nn.Conv2d, x: Tensor, out: object) -> int | None:
+    """Positions per example: a Linear's middle input dims, a Conv2d's output height x width."""
+
+    if isinstance(m, nn.Linear):
+        return math.prod(x.shape[1:-1])
+
+    if isinstance(out, Tensor) and out.ndim >= 3:
+        return out.shape[-2] * out.shape[-1]
+
+    return None
+
+
+def _module_order(module: nn.Module, run: Callable[[], object], found: _Forward) -> None:
+    """Forward order of parameterized modules, and what each Linear/Conv2d call saw.
 
     The root module, when it owns parameters, comes first as `ROOT_BLOCK`: its own
     parameters may be used anywhere in its forward, so it is the last layer only when no
     other module has parameters. It is never in the fired types, since hook backends need a
-    module path.
+    module path. Each Linear/Conv2d call counts; its input dims and positions are those of
+    its first call.
     """
 
     order: list[str] = []
-    fired: dict[str, type[nn.Module]] = {}
     handles: list[RemovableHandle] = []
     named = cast(list[tuple[str, nn.Module]], list(module.named_modules()))
 
@@ -218,14 +254,33 @@ def _module_order(
     for name, mod in named:
         if name and len(mod._parameters) > 0:
 
-            def hook(m: nn.Module, _i: object, _o: object, name: str = name) -> None:
+            def hook(
+                m: nn.Module,
+                args: tuple[object, ...],
+                kwargs: dict[str, object],
+                out: object,
+                name: str = name,
+            ) -> None:
                 if name not in order:
                     order.append(name)
 
-                if isinstance(m, nn.Linear | nn.Conv2d):
-                    fired[name] = type(m)
+                if not isinstance(m, nn.Linear | nn.Conv2d):
+                    return
 
-            handles.append(mod.register_forward_hook(hook))
+                found.fired[name] = type(m)
+                found.calls[name] = found.calls.get(name, 0) + 1
+                x = _first_input(args, kwargs)
+
+                if found.calls[name] > 1 or x is None:
+                    return
+
+                found.ndim[name] = x.ndim
+                positions = _layer_positions(m, x, out)
+
+                if positions is not None:
+                    found.positions[name] = positions
+
+            handles.append(mod.register_forward_hook(hook, with_kwargs=True))
 
     try:
         run()
@@ -233,7 +288,7 @@ def _module_order(
         for h in handles:
             h.remove()
 
-    return tuple(order), fired
+    found.order = tuple(order)
 
 
 def probe(
@@ -301,8 +356,9 @@ def probe(
 
     Returns:
         The `Capabilities`: which transforms work, with the failure messages of those that
-        don't, the module order, the hooked Linear and Conv2d types, the event size, the
-        tied names, the probed and selected names, and the connected and informed names.
+        don't, the module order, the hooked Linear and Conv2d types with their call
+        counts, input dims and positions, the event size, the output positions, the tied
+        names, the probed and selected names, and the connected and informed names.
 
     Raises:
         StructureError: The likelihood is a mapping and the outputs or targets are not
@@ -328,7 +384,7 @@ def probe(
     else:
         chosen = params
 
-    order, fired, event_size = _order_pass(model, lik, chosen, inputs, targets, n, failures, batch)
+    found = _order_pass(model, lik, chosen, inputs, targets, n, failures, batch)
 
     if connectivity is None or connectivity == "params":
         scope = None if connectivity is None or params is None else _sources(params)
@@ -351,9 +407,13 @@ def probe(
         vjp_twice=caps["vjp_twice"],
         jvp=caps["jvp"],
         vmap=caps["vmap"],
-        hooked_types=fired,
-        module_order=order,
-        event_size=event_size,
+        hooked_types=found.fired,
+        hooked_calls=found.calls,
+        hooked_ndim=found.ndim,
+        hooked_positions=found.positions,
+        output_positions=found.output_positions,
+        module_order=found.order,
+        event_size=found.event_size,
         tied=tied_names(module) if module is not None else {},
         failures=failures,
         probed=frozenset(params) if params is not None else None,
@@ -387,8 +447,8 @@ def _order_pass(
     n: int,
     failures: dict[str, str],
     batch: Batch,
-) -> tuple[tuple[str, ...], dict[str, type[nn.Module]], int | None]:
-    """One forward under `no_grad`: module order, hooked types, and the event size.
+) -> _Forward:
+    """One forward under `no_grad`: module order, hooked layers, event size and positions.
 
     The likelihood's output check runs on that forward's output, and with targets its
     `log_prob` too (`_check_log_prob`); a `StructureError` from either propagates. The
@@ -397,8 +457,7 @@ def _order_pass(
     """
 
     module = model.module
-    order: tuple[str, ...] = ()
-    fired: dict[str, type[nn.Module]] = {}
+    found = _Forward()
     out: list[PyTree] = []
 
     def run() -> None:
@@ -407,7 +466,7 @@ def _order_pass(
     try:
         with torch.no_grad():
             if module is not None:
-                order, fired = _module_order(module, run)
+                _module_order(module, run, found)
             else:
                 run()
     except StructureError:
@@ -418,7 +477,7 @@ def _order_pass(
         if module is not None:
             failures["module_order"] = _failure(e)
 
-        return order, fired, None
+        return _Forward()
 
     with torch.no_grad():
         _check_outputs(lik, out[0])
@@ -433,15 +492,29 @@ def _order_pass(
                 raise
 
     try:
-        event_size = _event_size(out[0], n)
+        found.event_size = _event_size(out[0], n)
+        found.output_positions = _output_positions(lik, out[0])
     except StructureError:
         raise
     except Exception as e:  # noqa: BLE001
         failures["event_size"] = _failure(e)
+        found.event_size = found.output_positions = None
 
-        return order, fired, None
+    return found
 
-    return order, fired, event_size
+
+def _output_positions(lik: LikelihoodTree, f: PyTree) -> int | None:
+    """Positions per example of `f` without its event axes; `None` when not known.
+
+    Known for one tensor and a likelihood with `event_axes`. Axis 0 is the batch.
+    """
+
+    if not isinstance(f, Tensor) or not isinstance(lik, HasEventAxes):
+        return None
+
+    axes = {a % f.ndim for a in lik.event_axes(f)}
+
+    return math.prod(s for i, s in enumerate(f.shape) if i > 0 and i not in axes)
 
 
 def _connected(

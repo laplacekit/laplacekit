@@ -243,6 +243,26 @@ def test_registered_dataclass_round_trips() -> None:
     assert lk.load(f, _mlp())["thing"] == _Registered(2)
 
 
+def test_load_fills_fields_newer_than_the_file_with_their_defaults() -> None:
+    caps = {"class": "laplacekit.core.types:Capabilities", "fields": {"vjp": True}}
+    loaded = lk.load(_forged({"dict": [["caps", caps]]}), _mlp())["caps"]
+
+    assert loaded == Capabilities(vjp=True)
+    assert loaded.hooked_calls == {} and loaded.output_positions is None
+
+
+def test_load_refuses_a_missing_field_without_a_default() -> None:
+    spec = {"class": f"{__name__}:_Registered", "fields": {}}
+
+    with pytest.raises(StructureError, match="other fields"):
+        lk.load(_forged(spec), _mlp())
+
+    extra = {"class": f"{__name__}:_Registered", "fields": {"n": 2, "m": 3}}
+
+    with pytest.raises(StructureError, match="other fields"):
+        lk.load(_forged(extra), _mlp())
+
+
 @dataclasses.dataclass(frozen=True)
 class _Plain:
     n: int

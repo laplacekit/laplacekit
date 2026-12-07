@@ -12,7 +12,8 @@ calls no function from the file: objects are rebuilt field by field, without the
 constructors. A class must be a `@pytree` class (or one registered with `serializable`)
 that is already imported, or one that laplacekit or a plugin registered under the
 `laplacekit.plugins` entry point defines. A function must be registered with
-`serializable`. The model is not saved: `load` takes it, as `load_state_dict` takes a
+`serializable`. A field the file lacks, added to its class after the file was written, gets
+its default. The model is not saved: `load` takes it, as `load_state_dict` takes a
 module. The file keeps a fingerprint of the module (each parameter and buffer by name,
 shape, dtype and a hash of its bytes), and `load` checks the model against it.
 """
@@ -446,10 +447,17 @@ class _Reader:
         return fn
 
     def _object(self, key: str, fields: Any, depth: int) -> Any:
-        cls = self._class(key)
-        names = {f.name for f in dataclasses.fields(cast(Any, cls))}
+        """Rebuild `key` field by field; a field newer than the file gets its default."""
 
-        if not isinstance(fields, dict) or set(fields) != names:
+        cls = self._class(key)
+        declared = {f.name: f for f in dataclasses.fields(cast(Any, cls))}
+
+        if not isinstance(fields, dict) or not set(fields) <= set(declared):
+            raise StructureError(f"load: {key} has other fields than the file's")
+
+        newer = {name: _default(f) for name, f in declared.items() if name not in fields}
+
+        if any(v is dataclasses.MISSING for v in newer.values()):
             raise StructureError(f"load: {key} has other fields than the file's")
 
         obj = object.__new__(cls)
@@ -460,7 +468,22 @@ class _Reader:
             if name == "model":
                 self.wrappers[id(obj)] = self.wrapper
 
+        for name, value in newer.items():
+            object.__setattr__(obj, name, value)
+
         return obj
+
+
+def _default(f: dataclasses.Field[Any]) -> Any:
+    """The field's default, a fresh one from its factory, or `dataclasses.MISSING`."""
+
+    if f.default is not dataclasses.MISSING:
+        return f.default
+
+    if f.default_factory is not dataclasses.MISSING:
+        return f.default_factory()
+
+    return dataclasses.MISSING
 
 
 def _list(value: Any, what: str) -> list[Any]:

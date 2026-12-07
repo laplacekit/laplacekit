@@ -259,6 +259,18 @@ class Capabilities:
         vmap: `torch.func.vmap` works.
         hooked_types: Module type of each Linear and Conv2d module whose forward hook
             fired in the probe.
+        hooked_calls: Number of forward calls of each module in `hooked_types`. A layer
+            used twice (shared weights) has 2.
+        hooked_ndim: Number of dims of the first input of each module in `hooked_types`,
+            batch axis included, at its first call.
+        hooked_positions: Positions per example of each module in `hooked_types`, at its
+            first call. For a Linear, the product of its input's middle dims (1 for an
+            `[N, D]` input, `T` for `[N, T, D]`); for a Conv2d, the height times the width
+            of its output.
+        output_positions: Positions per example of the outputs: the entries of f without
+            the likelihood's event axes (`HasEventAxes`), divided by the examples. `None`
+            when not probed, when the likelihood doesn't give its event axes, or when the
+            outputs are not one tensor.
         module_order: Parameterized modules: the root module first, as `"<root>"`
             (`ROOT_BLOCK`), when it owns parameters, then the others in the order their
             forward finished.
@@ -294,6 +306,10 @@ class Capabilities:
     jvp: bool = static(default=False)
     vmap: bool = static(default=False)
     hooked_types: Mapping[str, type[nn.Module]] = static(default_factory=dict[str, type[nn.Module]])
+    hooked_calls: Mapping[str, int] = static(default_factory=dict[str, int])
+    hooked_ndim: Mapping[str, int] = static(default_factory=dict[str, int])
+    hooked_positions: Mapping[str, int] = static(default_factory=dict[str, int])
+    output_positions: int | None = static(default=None)
     module_order: tuple[str, ...] = static(default=())
     tied: Mapping[str, tuple[str, ...]] = static(default_factory=dict[str, tuple[str, ...]])
     event_size: int | None = static(default=None)

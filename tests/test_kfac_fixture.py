@@ -178,3 +178,12 @@ def test_matches_frozen_curvlinops(case, frozen):
 
     for k in want:
         torch.testing.assert_close(got[k], want[k], rtol=1e-6, atol=1e-9, msg=f"{case}: {k}")
+
+
+def test_posterior_1_4_caps_load_with_the_newer_fields_empty():
+    model, _, _ = posterior_setup()
+    post = lk.load(POSTERIOR, model)
+
+    assert post.caps.module_order == ("0", "2", "4")
+    assert post.caps.hooked_calls == {} and post.caps.hooked_ndim == {}
+    assert post.caps.hooked_positions == {} and post.caps.output_positions is None

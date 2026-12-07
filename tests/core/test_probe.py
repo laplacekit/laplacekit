@@ -24,7 +24,7 @@ from laplacekit.core import (
     select,
 )
 from laplacekit.curvature import DenseGGN
-from laplacekit.likelihoods import Gaussian
+from laplacekit.likelihoods import Categorical, Gaussian
 
 
 class Gauss:
@@ -276,6 +276,85 @@ def test_hooked_conv2d_and_type_filter() -> None:
 
     with pytest.raises(CapabilityError, match="0"):
         caps.check(Requirements(hooks=(nn.Linear,)), "KFAC", blocks=["0", "2"])
+
+
+def test_hooked_calls_count_each_forward() -> None:
+    class Twice(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 3)
+            self.out = nn.Linear(3, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            return self.out(self.lin(self.lin(x)))
+
+    caps = probe(ModelFn.from_module(Twice()), Gauss(), _batch())
+
+    assert caps.hooked_calls == {"lin": 2, "out": 1}
+
+
+def test_hooked_ndim_and_positions_of_a_sequence_linear() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 4))
+    batch = Batch(inputs=torch.randn(4, 7, 3), targets=torch.randint(0, 4, (4, 7)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_ndim == {"0": 3, "2": 3}
+    assert caps.hooked_positions == {"0": 7, "2": 7}
+    assert caps.output_positions == 7
+
+
+def test_hooked_positions_of_a_strided_conv() -> None:
+    m = nn.Sequential(nn.Conv2d(1, 2, 3, stride=2, padding=1), nn.Flatten(), nn.Linear(32, 3))
+    batch = Batch(inputs=torch.randn(4, 1, 8, 8), targets=torch.randint(0, 3, (4,)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_ndim == {"0": 4, "2": 2}
+    assert caps.hooked_positions == {"0": 16, "2": 1}
+    assert caps.output_positions == 1
+
+
+def test_output_positions_without_the_class_axis() -> None:
+    m = nn.Sequential(nn.Conv2d(2, 3, 1))
+    batch = Batch(inputs=torch.randn(4, 2, 5, 5), targets=torch.randint(0, 3, (4, 5, 5)))
+    caps = probe(ModelFn.from_module(m), Categorical(class_dim=1), batch)
+
+    assert caps.hooked_positions == {"0": 25}
+    assert caps.output_positions == 25
+
+
+def test_output_positions_of_an_mlp_classifier() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 4))
+    batch = Batch(inputs=torch.randn(4, 3), targets=torch.randint(0, 4, (4,)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_positions == {"0": 1, "2": 1}
+    assert caps.output_positions == 1
+
+
+def test_output_positions_unknown_without_event_axes_or_one_tensor() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2))
+
+    assert probe(ModelFn.from_module(m), Gauss(), _batch()).output_positions is None
+
+    class Dict(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 4)
+
+        def forward(self, x: Tensor) -> dict[str, Tensor]:
+            return {"a": self.lin(x)}
+
+    batch = Batch(inputs=torch.randn(4, 3), targets={"a": torch.randint(0, 4, (4,))})
+    caps = probe(ModelFn.from_module(Dict()), {"a": Categorical()}, batch)
+
+    assert caps.output_positions is None
+
+
+def test_new_capability_fields_default_empty() -> None:
+    caps = Capabilities()
+
+    assert caps.hooked_calls == {} and caps.hooked_ndim == {} and caps.hooked_positions == {}
+    assert caps.output_positions is None
 
 
 def test_check_without_blocks_ignores_hooks() -> None:
