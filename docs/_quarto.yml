@@ -252,11 +252,16 @@ quartodoc:
         - Gaussian
     - subtitle: Priors
       contents:
-        - priors.Isotropic
-        - priors.Diagonal
-        - priors.Layerwise
-        - priors.KronSum
-        - priors.LowRankSum
+        - name: priors.Isotropic
+          include_inherited: true
+        - name: priors.Diagonal
+          include_inherited: true
+        - name: priors.Layerwise
+          include_inherited: true
+        - name: priors.KronSum
+          include_inherited: true
+        - name: priors.LowRankSum
+          include_inherited: true
     - subtitle: Subsets
       contents:
         - subsets.all
