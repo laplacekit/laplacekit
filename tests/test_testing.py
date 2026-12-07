@@ -646,7 +646,7 @@ def test_tunable_prior_passes() -> None:
     [
         (
             _CopiesTunable(torch.tensor(2.0, dtype=F64)),
-            r"tunable: tunable\(\) returned a tensor that is not a leaf of the prior .* "
+            r"tunable: .*tunable\(\) returned a tensor that is not a leaf of _CopiesTunable .* "
             r"for _CopiesTunable",
         ),
         (
