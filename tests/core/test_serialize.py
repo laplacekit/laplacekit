@@ -19,8 +19,8 @@ from laplacekit.core import (
     ModelFn,
     Selection,
     StructureError,
+    added_static,
 )
-from laplacekit.core._pytree import added_static
 
 F64 = torch.float64
 X_TEST = torch.tensor([[0.0, 1.0], [3.0, -1.0], [-2.0, 0.5]], dtype=F64)

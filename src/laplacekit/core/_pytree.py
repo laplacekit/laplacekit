@@ -59,10 +59,20 @@ def added_static(*, default_factory: Callable[[], T]) -> T: ...
 
 
 def added_static(**kwargs: Any) -> Any:
-    """A `static()` field added after files were saved: `lk.load` gives it its default.
+    """Mark a static field that a class gains after files with it were saved.
 
-    Only for a field whose default means what a file without it meant (an empty record
-    for "not known"). Other fields missing from a file make `lk.load` raise.
+    Use it in place of `static()` for a new field of a `@pytree` class that `lk.save`
+    writes. A file saved before the field existed lacks it, and `lk.load` gives the field
+    its default, so the default must keep the behaviour from before the field existed.
+    Any other field missing from a file makes `lk.load` raise `StructureError`.
+
+    ```python
+    @lk.core.pytree
+    class MyMethod:
+        fisher: str = lk.core.static(default="exact")
+        # Added later. "all" is what the class did before, so old files load unchanged.
+        positions: str = lk.core.added_static(default="all")
+    ```
 
     Args:
         **kwargs: `default` or `default_factory`, passed to `dataclasses.field`.
