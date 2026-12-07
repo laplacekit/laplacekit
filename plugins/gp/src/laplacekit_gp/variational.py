@@ -905,7 +905,7 @@ def fit_variational(
     gp.check_versions()
 
     gen = lk.core.spawn_generator(generator)
-    src = data if isinstance(data, lk.data.Data) else lk.data.from_loader(data)
+    src = lk.data.as_data(data)
     gp = detach_leaves(gp)
     leaves = _trained(gp, learn_inducing, learn_prior, learn_noise)
     old = tuple(t.old for t in leaves)
