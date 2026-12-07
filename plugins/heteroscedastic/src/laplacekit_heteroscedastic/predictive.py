@@ -26,6 +26,7 @@ from laplacekit.core import (
     SampleCov,
     pytree,
     spawn_generator,
+    stat_dtype,
     static,
 )
 from laplacekit_heteroscedastic.categorical import NoisyCategorical
@@ -215,7 +216,7 @@ def _factor_draws(fac: Tensor, n_samples: int, gen: torch.Generator) -> Iterator
     """
 
     dtype = fac.dtype
-    compute = torch.promote_types(dtype, torch.float32)
+    compute = stat_dtype(dtype)
     fac = fac.to(compute)
 
     for a in range(0, n_samples, _DRAW_CHUNK):

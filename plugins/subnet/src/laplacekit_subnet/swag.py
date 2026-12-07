@@ -94,7 +94,7 @@ def swag_variance(
         if value < 1:
             raise ValueError(f"subnet.swag_variance needs {name} >= 1, got {value}")
 
-    src = data if isinstance(data, lk.data.Data) else lk.data.from_loader(data)
+    src = lk.data.as_data(data)
     data_generator = lk.core.spawn_generator(generator)
 
     net = copy.deepcopy(model).train()
