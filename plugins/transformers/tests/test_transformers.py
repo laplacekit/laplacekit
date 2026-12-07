@@ -509,10 +509,11 @@ def test_large_vocab_fits_without_output_hessian_and_predicts(monkeypatch):
     approx = row(post, "hessian_approx")
 
     assert post.caps.event_size == 8 * vocab
-    # One sampled method over all 8 blocks; no exact DiagGGN, DenseGGN or KFAC. The small
-    # blocks get DenseGGN(fisher="mc"); an older core (the oldest-core job) picks
-    # DiagGGN(fisher="mc").
+    # One sampled method over all 8 blocks, never an exact one. A core whose KFAC takes
+    # masks picks KFAC(fisher="mc"); older cores (the oldest-core job) pick
+    # DenseGGN(fisher="mc") for the small blocks, or DiagGGN(fisher="mc").
     assert approx in (
+        "PerBlockCurvature({'*': KFAC(fisher='mc')})",
         "PerBlockCurvature({'*': DenseGGN(fisher='mc')})",
         "PerBlockCurvature({'*': DiagGGN(fisher='mc')})",
     )
