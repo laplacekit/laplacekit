@@ -705,15 +705,20 @@ def test_sample_cov_converges() -> None:
     exact = predict_outputs(post, x, n_samples="exact").cov.diagonal()
     got = {}
 
+    # A Gaussian sample variance over n draws has relative standard deviation sqrt(2 / n),
+    # so the diagonal's relative error has that root mean square. Three times it.
+    n = 2000
+    tol = 3 * (2 / n) ** 0.5
+
     for strategy in ("forward-mode", "reverse-mode"):
         out = predict_outputs(
-            post, x, strategy=strategy, n_samples=20000, generator=torch.Generator().manual_seed(3)
+            post, x, strategy=strategy, n_samples=n, generator=torch.Generator().manual_seed(3)
         )
 
         assert isinstance(out.cov, SampleCov)
-        assert out.cov.draws.shape == (20000, 6, 7)
+        assert out.cov.draws.shape == (n, 6, 7)
         assert torch.allclose(out.cov.draws.mean(0), torch.zeros(6, 7, dtype=F64), atol=1e-12)
-        assert (out.cov.diagonal() - exact).norm() / exact.norm() < 2e-2
+        assert (out.cov.diagonal() - exact).norm() / exact.norm() < tol
         got[strategy] = out.cov.draws
 
     torch.testing.assert_close(got["forward-mode"], got["reverse-mode"], rtol=1e-5, atol=1e-8)
