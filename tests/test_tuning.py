@@ -273,7 +273,8 @@ def test_predictive_nll_averages_over_batches() -> None:
     assert torch.allclose(nll, direct)
 
 
-@pytest.mark.parametrize("start", [5e-4, 1.0, 1e4])
+# The two extremes. Each start has its own optimum: `_blr`'s mean is the MAP at the start.
+@pytest.mark.parametrize("start", [5e-4, 1e4])
 def test_tune_converges_from_a_far_start(start) -> None:
     post, _, _ = _blr(start)
     want_prec, want_score = _grid_optimum(post, neg_log_marglik)
