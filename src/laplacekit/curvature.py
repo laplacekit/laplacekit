@@ -1761,10 +1761,12 @@ def _choose(
     # For a likelihood that can mask, `supports` checks the layer's positions against the
     # output's; without them (a 1.4 file) KFAC would only find out at the first batch.
     # So do a layer's calls and rows: KFAC checks them where the probe counted them.
+    # Weights need one row per example, as masks do; KFAC refuses them at the first batch.
     masked = likelihood is not None and _can_mask(likelihood)
     positions = caps.output_positions is not None and block in caps.hooked_positions
+    rows = not weighted or _hessiankit.layer_refusal(block, caps, rows=False) is None
     kfac = (
-        not weighted
+        rows
         and not caps.selected
         and (positions or not masked)
         and _hessiankit.counted(block, caps)
@@ -1825,10 +1827,11 @@ def default(
     a parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
     than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
     for a likelihood that can mask, a layer whose positions are neither the output's nor
-    one), or the batches carry per-example weights. It is also skipped when the probe
-    didn't count the layer's calls (`caps.hooked_calls`, empty in a 1.4 file), and, with a
-    likelihood that can mask, when it didn't record the positions (`caps.hooked_positions`,
-    `caps.output_positions`). It is skipped on every block once
+    one), or the batches carry per-example weights and the layer sees several rows per
+    example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is also
+    skipped when the probe didn't count the layer's calls (`caps.hooked_calls`, empty in a
+    1.4 file), and, with a likelihood that can mask, when it didn't record the positions
+    (`caps.hooked_positions`, `caps.output_positions`). It is skipped on every block once
     the probe recorded index selections (`caps.selected`), since `check` then refuses hook
     methods for the whole fit. KFAC also needs the layer's weight in the block, so a
     bias-only block goes to the next method.
@@ -1841,7 +1844,8 @@ def default(
         params: The parameters to fit. Their blocks are those of `Layout.by_module`.
         caps: The probe's capabilities.
         likelihood: The likelihood. With None, KFAC checks only the tie.
-        weighted: Whether the batches carry per-example weights.
+        weighted: Whether the batches carry per-example weights. KFAC weighs examples, but
+            not on a layer that sees several rows per example.
 
     Returns:
         The methods as a `PerBlockCurvature`. Blocks with the same method share one rule (`"*"` when

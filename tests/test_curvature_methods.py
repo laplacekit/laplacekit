@@ -601,21 +601,33 @@ def _hooked_mlp():
     return params, caps
 
 
-@pytest.mark.parametrize("lik", [_Custom(), None], ids=["custom", "weighted"])
-def test_default_skips_kfac_when_kfac_cannot_fit(lik):
+def test_default_skips_kfac_when_kfac_cannot_fit():
     from laplacekit.kfac import KFAC
 
     params, caps = _hooked_mlp()
-    weighted = lik is None
-    got = default(
-        params, caps, likelihood=Gaussian(sigma=1.0) if weighted else lik, weighted=weighted
-    )
+    got = default(params, caps, likelihood=_Custom())
 
-    fisher = "exact" if lik is None or isinstance(lik, core.HasOutputHessian) else "mc"
-
-    assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher=fisher), "2": DiagGGN(fisher=fisher)}
+    assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
     assert _chosen(params, caps, likelihood=Gaussian(sigma=1.0))["2"] == KFAC()
     assert _chosen(params, caps)["2"] == KFAC()  # no likelihood: as before
+
+
+def test_default_picks_kfac_for_weighted_batches_as_without():
+    """KFAC weighs the examples, so weights don't change the default on layers that see
+    one row per example."""
+
+    from laplacekit.kfac import KFAC
+
+    params, caps = _hooked_mlp()
+    lik = Gaussian(sigma=1.0)
+
+    assert _chosen(params, caps, likelihood=lik, weighted=True) == {
+        "0": DenseGGN(),
+        "2": KFAC(),
+    }
+    assert _chosen(params, caps, likelihood=lik, weighted=True) == _chosen(
+        params, caps, likelihood=lik
+    )
 
 
 def test_default_skips_kfac_where_calls_or_rows_are_unknown():
@@ -713,8 +725,11 @@ def test_default_skips_kfac_for_a_masked_likelihood_with_unknown_positions():
     assert got["2"] == DiagGGN(fisher="mc")
 
 
-def test_default_skips_kfac_for_a_weighted_masked_fit():
-    """Weighted fits keep today's choice, masked or not, even where positions match."""
+def test_default_picks_kfac_for_a_weighted_masked_fit_as_without():
+    """Weights don't change the choice for a likelihood that can mask: KFAC where the
+    positions match."""
+
+    from laplacekit.kfac import KFAC
 
     net, x, y = _segmenter()
     lik = Categorical(class_dim=1, ignore_index=255)
@@ -722,14 +737,11 @@ def test_default_skips_kfac_for_a_weighted_masked_fit():
     caps = lk.replace(core.probe(ModelFn.from_module(net), lik, Batch(x, y)), vmap=False)
     params = {k: v.detach() for k, v in net.named_parameters()}
 
-    assert _chosen(params, caps, likelihood=lik, weighted=True) == {
-        "0": DiagGGN(fisher="mc"),
-        "2": DiagGGN(fisher="mc"),
-    }
-    assert _chosen(params, caps, likelihood=Categorical(class_dim=1), weighted=True) == {
-        "0": DiagGGN(fisher="mc"),
-        "2": DiagGGN(fisher="mc"),
-    }
+    for likelihood in (lik, Categorical(class_dim=1)):
+        weighted = _chosen(params, caps, likelihood=likelihood, weighted=True)
+
+        assert weighted == _chosen(params, caps, likelihood=likelihood)
+        assert weighted["2"] == KFAC()
 
 
 def test_kfac_supports_is_what_init_checks():
@@ -862,9 +874,9 @@ def test_default_uses_sampled_methods_above_max_dense_event():
 
     assert _chosen(params, vjp_only) == {"fc": KFAC(), "emb": DiagGGN(fisher="mc")}
 
-    # KFAC can't take weights: the dense MC Fisher on both small blocks.
+    # KFAC weighs the examples: weights change nothing.
     assert _chosen(params, _big_event(big), weighted=True) == {
-        "fc": DenseGGN(fisher="mc"),
+        "fc": KFAC(fisher="mc"),
         "emb": DenseGGN(fisher="mc"),
     }
 

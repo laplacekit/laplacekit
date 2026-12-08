@@ -610,15 +610,37 @@ def test_unmatched_block_raises_before_data():
     assert ld.pulled == 1
 
 
-def test_default_with_weighted_batches_avoids_kfac():
+def test_default_with_weighted_batches_picks_kfac_as_without():
+    """Weighted batches get the methods unweighted ones do, KFAC on the large hidden block.
+    Integer weights give the precision of each example repeated that many times."""
+
     model, x, y = wide()
-    w = torch.linspace(0.5, 1.5, x.shape[0])
+    model, x = model.double(), x.double()
+    w = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64).repeat(30)
     data = [lk.Batch(x[i : i + 30], y[i : i + 30], w[i : i + 30]) for i in range(0, 90, 30)]
-    post = lk.laplace(
-        model, data, likelihood=lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None
+    kwargs = dict(likelihood=lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+
+    post = lk.laplace(model, data, **kwargs)
+    plain = lk.laplace(model, loader(x, y), **kwargs)
+
+    assert repr(post).splitlines()[2] == repr(plain).splitlines()[2]
+    assert isinstance(post.curvature.blocks["2"], lk.core.KronEigenbasis)
+
+    # An independent reference: each example repeated w times, unweighted.
+    reps = w.long()
+    repeated = lk.laplace(
+        model, loader(x.repeat_interleave(reps, 0), y.repeat_interleave(reps, 0)), **kwargs
     )
 
-    assert "('2',): DiagGGN()" in repr(post)
+    assert float(post.n_data) == float(repeated.n_data) == 180.0
+
+    for b, n in (("0", 240), ("2", 4860), ("4", 183)):
+        eye = torch.eye(n, dtype=torch.float64)
+        got = torch.stack([post.curvature.blocks[b].mv(e) for e in eye], dim=1)
+        want = torch.stack([repeated.curvature.blocks[b].mv(e) for e in eye], dim=1)
+
+        torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-10)
+
     assert lk.predict(post, x).probs.shape == (90, 3)
 
 

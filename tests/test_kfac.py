@@ -1333,6 +1333,51 @@ def test_rows_per_example_refuse_weights():
         fold(KFAC(), params, ctx, [weighted])
 
 
+def test_default_skips_kfac_for_weighted_rows_per_example():
+    """A layer that sees several rows per example can't weigh them, so a weighted fit's
+    default gives it what KFAC's refusal leaves, from the probe alone."""
+
+    from laplacekit.curvature import DiagGGN, default
+
+    _, ctx, params, _, _ = _pairs(stacked=True)
+    caps = lk.replace(ctx.caps, vmap=False)  # no DenseGGN, so KFAC is next
+    blocks = ["net.0", "net.2"]
+
+    plain = default(params, caps, likelihood=lk.Categorical()).by_block(blocks)
+    weighted = default(params, caps, likelihood=lk.Categorical(), weighted=True).by_block(blocks)
+
+    assert plain == {"net.0": KFAC(), "net.2": KFAC()}
+    assert weighted == {"net.0": DiagGGN(fisher="mc"), "net.2": DiagGGN(fisher="mc")}
+
+    # One row per example: weights keep KFAC.
+    _, ctx, params, _, _ = _pairs(stacked=False)
+    caps = lk.replace(ctx.caps, vmap=False)
+    weighted = default(params, caps, likelihood=lk.Categorical(), weighted=True).by_block(blocks)
+
+    assert weighted == {"net.0": KFAC(), "net.2": KFAC()}
+
+
+def test_weighted_front_door_fit_with_rows_per_example_avoids_kfac():
+    """The front door decides before data: a weighted fit of a model that runs both sides
+    of a pair through one layer never reaches KFAC's refusal at the first batch."""
+
+    model, _, _, x, y = _pairs(stacked=True)
+    model.net = (
+        nn.Sequential(nn.Linear(3, 70), nn.Tanh(), nn.Linear(70, 70), nn.Tanh(), nn.Linear(70, 1))
+        .double()
+        .eval()
+    )
+    w = torch.linspace(0.5, 1.5, 6, dtype=torch.float64)
+    kwargs = dict(likelihood=lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+
+    plain = lk.laplace(model, [Batch(x, y)], **kwargs)
+    post = lk.laplace(model, [Batch(x, y, w)], **kwargs)
+
+    assert "('net.2',): KFAC()" in repr(plain)
+    assert "KFAC" not in repr(post)
+    assert float(post.n_data) == float(w.sum())
+
+
 def test_reduce_rows_per_example_refused():
     """The reduce form can't group rows into examples, so a layer that sees both sides of
     a pair as rows of one batch is refused, by name."""
