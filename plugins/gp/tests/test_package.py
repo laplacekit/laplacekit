@@ -11,4 +11,4 @@ def test_entry_point_loads_the_plugin_record():
     ]
 
     assert ep.load() is lk.gp.plugin
-    assert ep.load() == lk.Plugin(supports=">=1.0,<2")
+    assert ep.load() == lk.Plugin(supports=">=1.4,<2")

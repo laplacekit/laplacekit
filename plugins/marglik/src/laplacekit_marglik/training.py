@@ -224,8 +224,8 @@ def train(
     `lk.laplace` fits the trainable parameters with `hessian_approx` and without tuning.
     `n_hypersteps` Adam steps at `lr_hyper` then minimize the fit's negative log marginal
     likelihood $-\log p(\mathcal{D} \mid \lambda, \sigma)$ in $\log \lambda$, and
-    also in $\log \sigma$ for a learned `lk.Gaussian()`. One Adam optimizer, in float64,
-    runs through the whole training. These are laplace-torch's `marglik_training`
+    also in $\log \sigma$ for a learned `lk.Gaussian()`. One Adam optimizer, in float64
+    (float32 on MPS), runs through the whole training. These are laplace-torch's `marglik_training`
     arguments.
 
     A per-output $\sigma$, `lk.Gaussian()` with `sigma_init=torch.ones(k)`, is fixed
@@ -245,8 +245,8 @@ def train(
     of that epoch back, and `posterior` is a new fit at the $\lambda$ and $\sigma$ of that
     value. A per-output $\sigma$ is the one that estimation was fitted with, before its
     update. When no estimation ran, `posterior` is fitted at the initial $\lambda$ and
-    $\sigma$. A 0-dim $\lambda$ stays in float64, as in the Adam steps, and a vector
-    $\lambda$ takes the model's dtype.
+    $\sigma$. A 0-dim $\lambda$ stays in float64 (float32 on MPS), as in the Adam steps,
+    and a vector $\lambda$ takes the model's dtype.
 
     Args:
         model: The network. Its trainable parameters are trained in place, and its train
@@ -320,7 +320,9 @@ def train(
     gen = lk.core.spawn_generator(generator)
 
     fn = ModelFn.from_module(model)
-    dtype = next(iter(params.values())).dtype
+    first_param = next(iter(params.values()))
+    dtype, device = first_param.dtype, first_param.device
+    wide = core.wide_dtype(device)
 
     gauss = likelihood if isinstance(likelihood, lk.Gaussian) else None
 
@@ -344,13 +346,13 @@ def train(
     def fit_values(logs: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
         """The prior leaves for a fit, detached.
 
-        0-dim in float64, larger in the model's dtype, as in the hypersteps.
+        0-dim in float64 (float32 on MPS), larger in the model's dtype, as in the hypersteps.
         """
 
         return tuple(x.detach().exp() if x.ndim == 0 else x.detach().exp().to(dtype) for x in logs)
 
     def step_values(logs: tuple[Tensor, ...], like: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-        """Leaves for a hyperstep: 0-dim in float64, larger ones in their own dtype."""
+        """Leaves for a hyperstep: 0-dim as the logs, larger ones in their own dtype."""
 
         return tuple(
             x.exp().reshape(t.shape) if t.ndim == 0 else x.exp().reshape(t.shape).to(t.dtype)
@@ -359,7 +361,7 @@ def train(
 
     # `prior_init` itself, not exp(log(prior_init)), which can be one ulp off.
     init_prior = tuple(
-        torch.full(x.shape, prior_init, dtype=torch.float64 if x.ndim == 0 else dtype)
+        torch.full(x.shape, prior_init, dtype=wide if x.ndim == 0 else dtype, device=device)
         for x in hypers.prior
     )
 

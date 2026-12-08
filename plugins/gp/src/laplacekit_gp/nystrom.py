@@ -38,6 +38,7 @@ from laplacekit.core import (
     pytree,
     stat_dtype,
     static,
+    wide_dtype,
 )
 from laplacekit_gp._gram import GramStat, ProjectedGram, check_event, gram_requirements
 from laplacekit_gp._jacobian import choose_via, features, outputs, refuse_mapping, rows
@@ -238,7 +239,8 @@ class ELLA:
 
     `points` selects $m$ inputs. At each one, `outputs` decides which $k$ Jacobian rows to
     take, and the rows stack into $R$, `[m k, P]`. The top `rank` eigenpairs
-    $(U, \Lambda)$ of the kernel $K = R R^\top$, computed in float64, give the basis
+    $(U, \Lambda)$ of the kernel $K = R R^\top$, computed in float64 (float32 on MPS), give
+    the basis
 
     $$V = R^\top U \Lambda^{-1/2}.$$
 
@@ -250,7 +252,7 @@ class ELLA:
 
     The kernel needs `rank` eigenvalues above ELLA's tolerance,
     $\epsilon \max(m k, P) \max_i |\lambda_i|$, where $\lambda_i$ are the eigenvalues of
-    $K$ and $\epsilon$ is the float64 machine epsilon. With fewer, the fit raises
+    $K$ and $\epsilon$ is the machine epsilon of that dtype. With fewer, the fit raises
     `ValueError` and names the usable rank. Every built-in `Points` knows $m$ in advance,
     so $m k < \text{rank}$ is caught before any data. Duplicate points and a Jacobian of
     lower rank show up once the points are picked, before the second pass. k-means can
@@ -452,13 +454,14 @@ class ELLA:
 
         coords = None if self.outputs == "all" else picked_coords(picked, e, f.device, repr(self))
 
-        r = rows(ctx.model, params, inputs, coords, torch.float64)
+        work = wide_dtype(f.device)
+        r = rows(ctx.model, params, inputs, coords, work)
 
         # ELLA's truncation: the top `rank` eigenpairs, each above the tolerance.
         evals, evecs = torch.linalg.eigh(r @ r.T)
         top = torch.argsort(evals, descending=True)[: self.rank]
         values = evals[top]
-        tol = torch.finfo(torch.float64).eps * max(r.shape) * evals.abs().max()
+        tol = torch.finfo(work).eps * max(r.shape) * evals.abs().max()
 
         if len(top) < self.rank or bool((values <= tol).any()):
             usable = int((evals > tol).sum())

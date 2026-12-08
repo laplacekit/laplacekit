@@ -1,8 +1,8 @@
 r"""The hyperparameters that `train` fits: the prior precision and the likelihood's noise.
 
 `PriorStructure` names how the weights share the precision (the prior's class). `train` keeps the
-precision and a one-element $\sigma$ as float64 logs, and Adam moves them on the negative log
-marginal likelihood. A per-output $\sigma$ stays fixed during a fit, and MacKay's
+precision and a one-element $\sigma$ as float64 logs (float32 on MPS), and Adam moves them on
+the negative log marginal likelihood. A per-output $\sigma$ stays fixed during a fit, and MacKay's
 closed-form update (`_noise_update`) sets it after each estimation.
 """
 
@@ -22,6 +22,7 @@ from laplacekit.core import (
     Likelihood,
     Params,
     TunablePrior,
+    wide_dtype,
 )
 
 L = TypeVar("L", bound="Likelihood", infer_variance=True)
@@ -41,10 +42,11 @@ per parameter block (`lk.priors.Layerwise`), and `"diagonal"` one per weight
 
 @dataclasses.dataclass(frozen=True)
 class _Hypers:
-    """The hyperparameters, as float64 logs.
+    """The hyperparameters, as float64 logs, or float32 on a device without float64 (MPS).
 
     They are the prior's precisions, in the prior's leaf order, and the one-element σ of
-    an `lk.Gaussian` when it is learned.
+    an `lk.Gaussian` when it is learned. The precisions live on the parameters' device, and
+    σ on its own.
     """
 
     structure: PriorStructure
@@ -63,15 +65,18 @@ def _init(
     log = math.log(prior_init)
     blocks = tuple(Layout.by_module(params).blocks)
     size = sum(p.numel() for p in params.values())
+    device = next(iter(params.values())).device
+    dtype = wide_dtype(device)
 
     if structure == "scalar":
-        prior = (torch.tensor(log, dtype=torch.float64),)
+        prior = (torch.tensor(log, dtype=dtype, device=device),)
     elif structure == "layerwise":
-        prior = tuple(torch.tensor(log, dtype=torch.float64) for _ in blocks)
+        prior = tuple(torch.tensor(log, dtype=dtype, device=device) for _ in blocks)
     else:
-        prior = (torch.full((size,), log, dtype=torch.float64),)
+        prior = (torch.full((size,), log, dtype=dtype, device=device),)
 
-    log_sigma = None if sigma is None else sigma.detach().to(torch.float64).log()
+    # A float64 leaf breaks the backward pass on MPS, even one on the CPU.
+    log_sigma = None if sigma is None else sigma.detach().to(dtype).log()
 
     for t in (*prior, *(() if log_sigma is None else (log_sigma,))):
         t.requires_grad_()

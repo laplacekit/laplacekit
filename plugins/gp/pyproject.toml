@@ -13,7 +13,7 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
 ]
-dependencies = ["laplacekit>=1.0,<2"]
+dependencies = ["laplacekit>=1.4,<2"]
 
 [project.entry-points."laplacekit.plugins"]
 laplacekit_gp = "laplacekit_gp:plugin"

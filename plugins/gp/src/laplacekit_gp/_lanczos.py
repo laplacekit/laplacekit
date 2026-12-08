@@ -9,6 +9,8 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from laplacekit.core import wide_dtype
+
 __all__ = ["lanczos", "pinv_root"]
 
 _BREAKDOWN = 1e-12
@@ -19,17 +21,18 @@ def lanczos(mv: Callable[[Tensor], Tensor], v0: Tensor, steps: int) -> tuple[Ten
     """Q `[n, k]` with orthonormal columns, and the tridiagonal T = Qᵀ K Q `[k, k]`.
 
     `mv` applies K, and `v0`, `[n]`, is the start vector. Each new vector is
-    orthogonalized twice against all earlier ones. Everything runs in float64, and `mv`
-    receives float64 vectors. Lanczos stops after `steps` steps, or earlier when β, the
-    norm of the next residual, falls below 1e-12 times the norm of T. The Krylov space is
-    then invariant, so k ≤ `steps`. Raises `ValueError` when `v0` is zero or `steps` is
-    below 1.
+    orthogonalized twice against all earlier ones. Everything runs in float64, or float32
+    on a device without float64 (MPS), and `mv` receives vectors in that dtype. Lanczos
+    stops after `steps` steps, or earlier when β, the norm of the next residual, falls
+    below 1e-12 times the norm of T. The Krylov space is then invariant, so k ≤ `steps`.
+    Raises `ValueError` when `v0` is zero or `steps` is below 1.
     """
 
     if steps < 1:
         raise ValueError(f"lanczos needs steps >= 1, got {steps}")
 
-    v = v0.to(torch.float64)
+    dtype = wide_dtype(v0.device)
+    v = v0.to(dtype)
     norm = v.norm()
 
     if not bool(norm > 0):
@@ -40,7 +43,7 @@ def lanczos(mv: Callable[[Tensor], Tensor], v0: Tensor, steps: int) -> tuple[Ten
     betas: list[Tensor] = []
 
     for j in range(steps):
-        w = mv(qs[j]).to(torch.float64)
+        w = mv(qs[j]).to(dtype)
         alphas.append(qs[j] @ w)
         q = torch.stack(qs, dim=1)
 

@@ -68,4 +68,4 @@ __all__: list[str] = [
     "variational_loss",
 ]
 
-plugin = lk.Plugin(supports=">=1.0,<2")
+plugin = lk.Plugin(supports=">=1.4,<2")
