@@ -447,6 +447,7 @@ for name, post in joint.items():
 #
 # The printed times include the search for $\lambda$.
 # Among the all-layer fits, KFAC is far ahead of the diagonal.
+# EKFAC lands next to KFAC: on this network, correcting the eigenvalues barely moves $\log Z$, and their confidences on the corrupted digits lie on top of each other.
 # Notice that the diagonal drops every correlation between weights.
 # By Hadamard's inequality, $\det \Lambda \leq \prod_j \Lambda_{jj}$.
 # So, compared with the full precision, dropping them can only raise $\log \det \Lambda$, and with it the Occam factor.
@@ -506,7 +507,7 @@ for name, conf in curves.items():
 ax.axhline(0.1, color="0.6", linestyle=":", label="chance")
 ax.set_xlabel("noise level $t$")
 ax.set_ylabel("mean confidence")
-ax.legend(loc="upper right")
+ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1))
 plt.show()
 
 # %% [markdown]
