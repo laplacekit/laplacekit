@@ -136,6 +136,10 @@ def rkhs_norm(prior: FunctionPrior, inputs: Tensor, f: Tensor, /) -> Tensor:
         )
     ```
 
+    Under `Periodic`, or a product of periodic kernels only, this loss can train the
+    network to a constant without an error. A much larger `prior.jitter`, or a sum with a
+    full-rank kernel such as `Periodic(...) + RBF(...)`, avoids it.
+
     Args:
         prior: The prior, with the kernel and the mean $\mu$.
         inputs: The $n$ points, one tensor `[n, ...]`.
