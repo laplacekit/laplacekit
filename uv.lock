@@ -1885,6 +1885,8 @@ dev = [
     { name = "pyyaml" },
     { name = "quartodoc" },
     { name = "ruff" },
+    { name = "torchvision", version = "0.29.2", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
+    { name = "torchvision", version = "0.29.2+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
     { name = "transformers" },
     { name = "ty" },
 ]
@@ -1966,6 +1968,7 @@ dev = [
     { name = "pyyaml", specifier = ">=6" },
     { name = "quartodoc", specifier = ">=0.9" },
     { name = "ruff", specifier = ">=0.14" },
+    { name = "torchvision", specifier = ">=0.29.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "transformers", specifier = ">=5.23.0" },
     { name = "ty", specifier = ">=0.0.104" },
 ]

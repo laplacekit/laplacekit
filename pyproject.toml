@@ -67,6 +67,9 @@ dev = [
   "quartodoc>=0.9",
   "griffe<2",
   "pytest-xdist>=3.8.0",
+  # transformers and peft import it; the health check tests it. From the CPU index, like
+  # torch, so the old cores' Curvlinops in the oldest-core job don't pull a mismatched one.
+  "torchvision>=0.29.1",
 ]
 # Cloudflare Pages' PR previews (`make docs-pages`): renders docs/_freeze/ without running
 # any page, so no torch or plugins, only Quarto and the reference builder.

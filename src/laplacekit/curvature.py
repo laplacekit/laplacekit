@@ -1261,12 +1261,12 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
     model routes examples (experts), and every block takes the autograd path. A weight also
     used outside its layer's call is caught only during the fit, and raises
     `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be example $n$
-    of the output, and nothing checks it. A model that reorders the examples before such a
-    layer, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal without weights.
-    With `Batch.weights`, each row gets the weight of the example at its index, the wrong
-    one. Put the model in eval mode first: hessiankit warns about a module in training mode,
-    with a `UserWarning` (`hessiankit.HessiankitWarning`). To silence it, use
-    `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
+    of the output, and nothing checks it. A model that reorders the examples between such a
+    layer and the output, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal
+    without weights. With `Batch.weights`, each row gets the weight of the example at its
+    index, the wrong one. Put the model in eval mode first: hessiankit warns about a module
+    in training mode, with a `UserWarning` (`hessiankit.HessiankitWarning`). To silence it,
+    use `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
     `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after `import
     hessiankit`.
 

@@ -354,8 +354,8 @@ class KFAC:
     hessiankit takes row $n$ of a layer's input to be example $n$ of the output and, for
     a layer with as many positions as the output, its position $t$ to be the output's
     position $t$. Nothing checks either. A model that reorders the examples or positions
-    before a layer, as in `lin(x.flip(0)).flip(0)` or `lin(x).flip(1)`, gets the right
-    factors without weights or a mask, and wrong ones with them.
+    between a layer and the output, as in `lin(x.flip(0)).flip(0)` or `lin(x).flip(1)`,
+    gets the right factors without weights or a mask, and wrong ones with them.
 
     The empirical Fisher needs targets and can't apply a late $\sigma$, so it takes
     a fixed $\sigma$ such as `Gaussian(sigma=0.1)`, but not `Gaussian()`, which learns it.
@@ -684,8 +684,9 @@ class KFAC:
         if batch.weights is None:
             every = torch.tensor(float(batch.size), dtype=dtype, device=stat.weight.device)
         else:
-            w = batch.weights.detach().to(stat.weight.device)
-            every = w.sum(dtype=dtype)
+            # Summed where the weights are, in the statistic's dtype: a float16 sum can
+            # overflow, and a float64 tensor can't go to MPS.
+            every = batch.weights.detach().sum(dtype=dtype).to(stat.weight.device)
 
         return KronStat(a, g, stat.weight + every, stat.shapes, stat.kept_weight + total.to(dtype))
 
