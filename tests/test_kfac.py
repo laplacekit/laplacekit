@@ -1437,7 +1437,7 @@ def test_rows_per_example_are_the_probes():
     caps = lk.replace(ctx.caps, hooked_rows={"net.0": 3, "net.2": 3})
     three = dataclasses.replace(ctx, caps=caps)
 
-    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 12 rows for 6 examples.*3 per"):
+    with pytest.raises(lk.CapabilityError, match=r"net\.0.*12 rows.*6.*= 3"):
         fold(KFAC(), params, three, [Batch(x, y)])
 
 
@@ -1457,6 +1457,26 @@ def test_rows_per_example_refuse_reduce_and_masks_at_init():
 
     assert not KFAC.supports(lk.Categorical(ignore_index=-100), ctx.caps, params)
     assert KFAC.supports(lk.Categorical(), ctx.caps, params)
+
+
+def test_rows_per_example_refuse_support_positions():
+    """`input_positions="support"` keeps the positions each example's gradient reaches, so
+    it needs to know which rows belong to which example; init refuses a layer with two,
+    before any data, and so does the fit."""
+
+    _, ctx, params, x, y = _pairs(stacked=True)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example.*support"):
+        KFAC(input_positions="support").init(params, ctx)
+
+    stat = KFAC().init(params, ctx)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example"):
+        KFAC(input_positions="support").update(stat, params, Batch(x, y), _gen(0), ctx)
+
+    # One row per example: "support" fits.
+    _, ctx, params, x, y = _pairs(stacked=False)
+    fold(KFAC(input_positions="support"), params, ctx, [Batch(x, y)])
 
 
 class _Shared(nn.Module):
@@ -1666,11 +1686,18 @@ class _BigShared(nn.Module):
         return self.head(torch.tanh(self.enc(torch.tanh(self.enc(x)))))
 
 
-def test_unrecorded_rows_keep_today_for_explicit_kfac():
-    """Capabilities without the call and row counts (a 1.4 file): explicit KFAC still takes
-    a pair model's rows as found on each batch."""
+def test_unrecorded_rows_ask_for_the_probe():
+    """Capabilities without the row counts (a 1.4 file, or a fit without a probe): a layer
+    that sees both sides of a pair as rows is refused by name, and the error says to probe.
+    One row per example needs no count."""
 
     _, ctx, params, x, y = _pairs(stacked=True)
+    old = dataclasses.replace(ctx, caps=lk.replace(ctx.caps, hooked_calls={}, hooked_rows={}))
+
+    with pytest.raises(lk.CapabilityError, match=r"(?s)net\.0.*probe"):
+        fold(KFAC(), params, old, [Batch(x, y)])
+
+    _, ctx, params, x, y = _pairs(stacked=False)
     old = dataclasses.replace(ctx, caps=lk.replace(ctx.caps, hooked_calls={}, hooked_rows={}))
     got = fold(KFAC(), params, old, [Batch(x, y)])
     want = fold(KFAC(), params, ctx, [Batch(x, y)])
@@ -1817,7 +1844,7 @@ def test_reduce_cancel_warning_passes_through():
     with pytest.warns(UserWarning, match="enc.*cancel") as caught:
         stat = fold(KFAC(form="reduce"), params, ctx, [Batch(x, y)])
 
-    assert {type(w.message).__name__ for w in caught} == {"HessiankitWarning"}
+    assert [type(w.message).__name__ for w in caught] == ["HessiankitWarning"]  # once
     assert float(stat.g["enc"].abs().max()) < 1e-12
 
 

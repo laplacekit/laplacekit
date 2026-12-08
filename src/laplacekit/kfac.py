@@ -186,16 +186,17 @@ def _unhookable(
     blocks: Iterable[str],
     caps: Capabilities,
     form: Literal["expand", "reduce"] = "expand",
+    positions: Literal["all", "support"] = "all",
 ) -> str | None:
     """Why hessiankit can't take one of the layers `blocks`, from the probe, or None.
 
     A layer must run once per forward, on a fixed number of rows per example on dim 0.
-    Several rows per example need `form="expand"` and a likelihood that can't mask. A
-    layer the probe didn't count (a 1.4 file) refuses nothing.
+    Several rows per example need `form="expand"`, `input_positions="all"` and a likelihood
+    that can't mask. A layer the probe didn't count (a 1.4 file) refuses nothing.
     """
 
     masks = lik is not None and _can_mask(lik)
-    rows = form == "expand" and not masks
+    rows = form == "expand" and positions == "all" and not masks
 
     for b in blocks:
         why = layer_refusal(b, caps, rows=rows)
@@ -204,16 +205,17 @@ def _unhookable(
             continue
 
         if caps.hooked_rows.get(b, 1) != 1 and caps.hooked_calls.get(b) == 1:
-            which = (
-                'form="reduce" sums over each example\'s positions'
-                if form == "reduce"
-                else "the likelihood's mask applies per example"
-            )
+            if form == "reduce":
+                which = 'form="reduce" sums over each example\'s positions'
+            elif positions == "support":
+                which = 'input_positions="support" keeps the positions each example reaches'
+            else:
+                which = "the likelihood's mask applies per example"
 
             return (
                 f"KFAC: {why}, and {which}, which needs to know the rows of each example. "
-                'Use form="expand" without a mask, DiagGGN or DenseGGN, or leave the layer '
-                "out of the subset"
+                'Use form="expand" and input_positions="all" without a mask, DiagGGN or '
+                "DenseGGN, or leave the layer out of the subset"
             )
 
         return f"KFAC: {why}. Use DiagGGN or DenseGGN, or leave the layer out of the subset"
@@ -364,12 +366,14 @@ class KFAC:
     is per sequence.
 
     Tied tensors are refused, since the hooks see only the layer's own use. So are
-    parameters the probe found the outputs don't depend on (`Capabilities.connected`),
-    such as an auxiliary head that runs but isn't returned, a parameter also used
-    outside its layer's call, and a layer that runs more than once per forward (a shared
-    encoder) or doesn't see the examples on dim 0 of its input (sequence first,
-    `[T, N, D]`). The probe finds the last two before any data
-    (`Capabilities.hooked_calls`, `hooked_rows`).
+    parameters the probe found the outputs don't depend on (`Capabilities.connected`), such
+    as an auxiliary head that runs but isn't returned, a parameter also used outside its
+    layer's call, and a layer that runs more than once per forward (a shared encoder) or
+    doesn't see the examples on dim 0 of its input (sequence first, `[T, N, D]`). The probe
+    finds the last two before any data (`Capabilities.hooked_calls`, `hooked_rows`). A layer
+    that sees several rows per example on dim 0 (both sides of a pair in one call, say)
+    needs the probe's count: a fit without the probe, or with capabilities saved by 1.4,
+    refuses it.
 
     `form` decides what KFAC does with a layer that sees several positions per example
     (tokens, pixels). `"expand"`, the default, treats each position like an example, as
@@ -395,7 +399,8 @@ class KFAC:
     output reads only some of them, such as a head run on every token of which only the
     last is read: then $A$ holds only the positions the output's gradients reach, the last
     token's. An example none of whose positions they reach keeps all of them. $G$ is the
-    same either way.
+    same either way. `"support"` refuses a layer that sees several rows per example on
+    dim 0, since it can't tell which rows belong to which example.
 
     Each batch costs one forward and one backward pass per output factor: the number of
     classes (or outputs) with `"exact"`, `mc_samples` with `"mc"`, one with
@@ -521,10 +526,10 @@ class KFAC:
                 `"empirical"`, a parameter is a tied tensor or one the outputs don't depend
                 on (`caps.connected`), a layer runs more than once per forward or doesn't
                 see a fixed number of rows per example on dim 0 (when the probe counted
-                its calls), a layer sees several rows per example with `form="reduce"` or
-                a likelihood that can mask, the likelihood can mask and a layer's positions
-                are neither the output's nor one, there are no parameters, or a block has
-                no weight in the subset.
+                its calls), a layer sees several rows per example with `form="reduce"`,
+                `input_positions="support"` or a likelihood that can mask, the likelihood
+                can mask and a layer's positions are neither the output's nor one, there are
+                no parameters, or a block has no weight in the subset.
         """
 
         unsupported = _unsupported(ctx.likelihood)
@@ -554,7 +559,7 @@ class KFAC:
         if mismatched is not None:
             raise CapabilityError(mismatched)
 
-        unhookable = _unhookable(ctx.likelihood, blocks, ctx.caps, self.form)
+        unhookable = _unhookable(ctx.likelihood, blocks, ctx.caps, self.form, self.input_positions)
 
         if unhookable is not None:
             raise CapabilityError(unhookable)
@@ -604,7 +609,8 @@ class KFAC:
             CapabilityError: The batch has no targets with `"empirical"` or with a
                 likelihood that masks by its targets, or hessiankit can't handle a layer
                 (a parameter used outside its layer's call, say), or a layer sees another
-                number of rows per example than the probe found, or several with weights.
+                number of rows per example than the probe found (one when it found none),
+                or several with weights.
             ValueError: A weight is negative, or a `Bernoulli` target lies outside
                 $[0, 1]$ with `"empirical"`.
             StructureError: A per-output $\sigma$ doesn't fit the outputs' event shape, the

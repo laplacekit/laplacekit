@@ -74,7 +74,7 @@ def test_health_checks_hessiankit_against_the_required_range(monkeypatch):
     assert all(c.name != "curvlinops-for-pytorch" for c in core)
 
 
-@pytest.mark.parametrize("installed", ["0.0.9", "0.2.0"])
+@pytest.mark.parametrize("installed", ["0.1.0", "0.3.0"])
 def test_health_hessiankit_outside_the_range_is_error(monkeypatch, installed):
     fake_entry_points(monkeypatch)  # the core only
 
@@ -86,7 +86,7 @@ def test_health_hessiankit_outside_the_range_is_error(monkeypatch, installed):
     check = report.packages[CORE][1]
 
     assert check.name == "hessiankit" and check.status == "error"
-    assert installed in check.detail and ">=0.1,<0.2" in check.detail
+    assert installed in check.detail and ">=0.2,<0.3" in check.detail
     assert not report.ok
 
 
@@ -105,7 +105,7 @@ def test_health_hessiankit_missing_is_error(monkeypatch):
     check = lk.health().packages[CORE][1]
 
     assert check.name == "hessiankit" and check.status == "error"
-    assert "not installed" in check.detail and ">=0.1,<0.2" in check.detail
+    assert "not installed" in check.detail and ">=0.2,<0.3" in check.detail
 
 
 def test_health_core_comes_first(monkeypatch):

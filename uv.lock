@@ -1105,15 +1105,15 @@ wheels = [
 
 [[package]]
 name = "hessiankit"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cf/3a/8b9470a8185def2457dc9cee59e8c76843255f8ec78b6ad37e6a886bd2b6/hessiankit-0.1.0.tar.gz", hash = "sha256:f9cee98e235ca2fb6ce1dc57381ba7e64d14b01f7489dd6c487c038730586150", size = 86113, upload-time = "2026-12-07T13:08:50.755Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/ec/9d4390120d1a057519e9c46a13a1c1e34f9c5b0eabd59129431d854c5b96/hessiankit-0.2.0.tar.gz", hash = "sha256:89d0979bbcf7069a2c403478ea3e2acd71b4d72b3bfc27e4fa4bb996a453a25f", size = 88449, upload-time = "2026-12-08T12:06:05.004Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/6a/ab9c5466d4d807822b5c398f80c4dcd6237fdd02268e9ee57c4de55b088b/hessiankit-0.1.0-py3-none-any.whl", hash = "sha256:129f9a74abacdd742cf9c96f41ec159aa762b104fd7ad48aeb324cbcc2cd0bb0", size = 95588, upload-time = "2026-12-07T13:08:49.243Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/5e/6ec3a9c11ba76031385648a028e1acfd33c88c118183bea6a5557d1d7c23/hessiankit-0.2.0-py3-none-any.whl", hash = "sha256:bda86b0e2fef68ff37c13cc5b78de27afa3079d82c487c55a224d402e342d1ef", size = 97911, upload-time = "2026-12-08T12:06:03.545Z" },
 ]
 
 [[package]]
@@ -1929,7 +1929,7 @@ docs-site = [
 
 [package.metadata]
 requires-dist = [
-    { name = "hessiankit", specifier = ">=0.1,<0.2" },
+    { name = "hessiankit", specifier = ">=0.2,<0.3" },
     { name = "laplacekit-diffusers", marker = "extra == 'all'", editable = "plugins/diffusers" },
     { name = "laplacekit-diffusers", marker = "extra == 'diffusers'", editable = "plugins/diffusers" },
     { name = "laplacekit-gp", marker = "extra == 'all'", editable = "plugins/gp" },

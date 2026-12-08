@@ -7,15 +7,14 @@ become laplacekit's: a model it can't handle is a `CapabilityError`, factors or 
 that don't fit the outputs are a `StructureError`.
 """
 
-import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import EllipsisType
-from typing import ClassVar, Literal, cast
+from typing import Literal, cast
 
 import hessiankit as hk
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 
 from laplacekit.core import (
     Batch,
@@ -44,7 +43,7 @@ def layer_refusal(block: str, caps: Capabilities, *, rows: bool) -> str | None:
     """Why the probe says hessiankit can't take the layer `block`, or None.
 
     hessiankit takes a layer called once per forward, on one row per example on dim 0 of
-    its input, or with `rows`, on a fixed number of rows per example (see `_Rows`). A layer
+    its input, or with `rows`, on a fixed number of rows per example (`stacked=`). A layer
     the probe didn't count (`caps.hooked_calls`, empty in capabilities saved by 1.4)
     refuses nothing here; `counted` tells it apart.
     """
@@ -92,119 +91,6 @@ def counted(block: str, caps: Capabilities) -> bool:
     return block in caps.hooked_calls
 
 
-@dataclass(frozen=True)
-class _Rows:
-    """A built-in layer rule that also takes several rows per example on dim 0.
-
-    A model can run a layer on k rows per example, stacked on dim 0: both sides of a pair
-    in one call, say. Then the rows count as Curvlinops 3.0.1 counts them: each adds its
-    inputs to `A` in full, as an example would (`rows` records k, and `run` scales `A` by
-    it), and its output gradients to `G`. These sums don't depend on which row belongs to
-    which example when every example weighs the same, so the rows are grouped in order.
-    Per-example weights and masks do depend on it, so a layer with several rows per
-    example refuses them.
-
-    k is the probe's (`expected`, from `Capabilities.hooked_rows`); a batch on which the
-    layer sees another number is refused. A layer the probe didn't record takes k from
-    each batch.
-    """
-
-    inner: hk.LayerRule
-    what: str
-    plain: bool
-    batch: dict[str, int]
-    rows: dict[str, int]
-    expected: Mapping[str, int]
-
-    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
-        self.inner.check(module, x, name)
-        n = self.batch["n"]
-        k = self.expected.get(name)
-
-        if k is None:
-            if x.shape[0] == n or x.shape[0] % n != 0:
-                return
-
-            k = x.shape[0] // n
-        elif x.shape[0] != k * n:
-            raise CapabilityError(
-                f"{self.what}: layer {name!r} sees {x.shape[0]} rows for {n} examples, but "
-                f"the probe found {k} per example; a layer must see the same number of rows "
-                "per example on every batch"
-            )
-
-        if k == 1:
-            return
-
-        self.rows[name] = k
-
-        if not self.plain:
-            raise CapabilityError(
-                f"{self.what}: layer {name!r} sees {k} rows per example "
-                f"({x.shape[0]} rows for {n} examples), and per-example weights or masks "
-                "need to know which rows belong to which example; fit without them"
-            )
-
-    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
-        return self._grouped(self.inner.inputs(module, x))
-
-    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
-        return self._grouped(self.inner.grads(module, g))
-
-    def _grouped(self, t: Tensor) -> Tensor:
-        """`[k N, T, ...]` as `[N, k T, ...]`; hessiankit refuses other row counts."""
-
-        n = self.batch["n"]
-
-        if t.shape[0] == n or t.shape[0] % n != 0:
-            return t
-
-        return t.reshape(n, -1, *t.shape[2:])
-
-
-@dataclass(frozen=True)
-class _Coherence:
-    """How much each layer's output gradients agree across an example's positions.
-
-    The state is `(summed, squares)`: `sum_n w_n sum_e ||sum_t d_nte||^2` and
-    `sum_n w_n sum_e sum_t ||d_nte||^2`, the traces of the reduce and expand forms' `G`.
-    Their ratio is near 0 when the gradients cancel over the positions.
-    """
-
-    requires: ClassVar[hk.Requirements] = hk.Requirements()
-
-    def init(self, layer: hk.Layer, /) -> tuple[Tensor, Tensor]:
-        zero = torch.zeros((), dtype=layer.dtype, device=layer.device)
-
-        return zero, zero
-
-    def update(self, state: tuple[Tensor, Tensor], c: hk.Capture, /) -> tuple[Tensor, Tensor]:
-        d = c.d.detach()
-        summed = (c.weight * d.sum(1).square().sum(-1)).sum()
-        squares = (c.weight * d.square().sum((1, 2))).sum()
-
-        return state[0] + summed, state[1] + squares
-
-    def merge(self, a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], /) -> tuple[Tensor, Tensor]:
-        return a[0] + b[0], a[1] + b[1]
-
-
-def _warn_cancelled(what: str, coherence: Mapping[str, tuple[Tensor, Tensor]]) -> None:
-    """Warn, as `hk.kfac(form="reduce")` does, for each layer whose gradients cancel."""
-
-    for name, (summed, squares) in coherence.items():
-        if squares <= 0 or summed / squares >= hk.REDUCE_CANCEL_RATIO:
-            continue
-
-        warnings.warn(
-            f"{what}: the output gradients of layer {name!r} cancel over its positions, so "
-            f"the reduce form's G is close to zero (their coherence is below "
-            f'{hk.REDUCE_CANCEL_RATIO}). Use form="expand" for this model',
-            hk.HessiankitWarning,
-            stacklevel=4,
-        )
-
-
 def run(
     ctx: FitContext,
     params: Params,
@@ -237,10 +123,10 @@ def run(
             parameters in its model passes whether any of those requires grad too.
         kfac: Compute the Kronecker factors in this form, with one `G` for a grouped
             convolution, as Curvlinops 3.0.1 does. With `"expand"` (and no diagonal), a
-            Linear or Conv2d layer may see k rows per example on dim 0, k as the probe
-            found (`Capabilities.hooked_rows`). With `"reduce"`,
-            a layer whose output gradients cancel over its positions gets a
-            `HessiankitWarning`, as from `hk.kfac(form="reduce")`.
+            layer may see k rows per example on dim 0, k as the probe found
+            (`Capabilities.hooked_rows`). Each row then adds its inputs to `A` in full, as
+            an example would, as Curvlinops 3.0.1 counts them. With `"reduce"`, hessiankit
+            warns about a layer whose output gradients cancel over its positions.
         output_mask: The output mask with size 1 on each event axis, and the event axes.
         a_positions: The positions in `A` and `T_n`: every one (`"all"`, as Curvlinops
             3.0.1), or those the output gradients reach (`"support"`). For `kfac` only.
@@ -251,8 +137,9 @@ def run(
     Raises:
         CapabilityError: hessiankit can't handle a layer: it has no rule, runs other than
             once, isn't reached by the outputs, or its parameter is used outside its call;
-            or a layer sees several rows per example, and the batch has weights or a mask
-            or `kfac` is `"reduce"`.
+            or a layer sees another number of rows per example than the probe found (none
+            recorded counts as one), or several with weights, a mask, `"reduce"` or
+            `"support"`.
         StructureError: The factors, weights or mask don't fit the outputs or the layers.
     """
 
@@ -276,21 +163,21 @@ def run(
 
         return out
 
-    rules: Mapping[type[nn.Module], hk.LayerRule] = hk.DEFAULT_RULES
-    rows: dict[str, int] = {}
+    stacked: dict[str, int] = {}
 
     if kfac == "expand" and not diagonal:
-        plain = batch.weights is None and output_mask is None
-        own_rules = {
-            t: _Rows(rule, what, plain, batch_size, rows, ctx.caps.hooked_rows)
-            for t, rule in ((nn.Linear, hk.LinearRule()), (nn.Conv2d, hk.Conv2dRule()))
-        }
-        rules = {**hk.DEFAULT_RULES, **own_rules}
+        stacked = {b: k for b in blocks if (k := ctx.caps.hooked_rows.get(b, 1)) != 1}
 
-    extra: dict[str, hk.Reduction] = {}
+    if stacked and (
+        batch.weights is not None or output_mask is not None or a_positions == "support"
+    ):
+        b, k = next(iter(stacked.items()))
 
-    if kfac == "reduce":
-        extra["coherence"] = _Coherence()
+        raise CapabilityError(
+            f"{what}: layer {b!r} sees {k} rows per example, and per-example weights, "
+            'masks and input_positions="support" need to know which rows belong to which '
+            "example; fit without them"
+        )
 
     first = next(iter(own.values()))
     if create_graph is None:
@@ -315,22 +202,29 @@ def run(
             output_mask=mask,
             event_axes=axes,
             dtype=stat_dtype(first.dtype),
-            rules=rules,
             create_graph=graph,
-            reductions=extra,
+            stacked=stacked or None,
         )
-    except (hk.UnsupportedLayerError, hk.CaptureError) as e:
+    except hk.CaptureError as e:
+        hint = ""
+
+        if any(b not in ctx.caps.hooked_rows for b in blocks):
+            hint = (
+                ". The capabilities don't record each layer's rows per example; probe the "
+                "model (`lk.core.probe`) and fit with its capabilities"
+            )
+
+        raise CapabilityError(f"{what}: {e}{hint}") from e
+    except hk.UnsupportedLayerError as e:
         raise CapabilityError(f"{what}: {e}") from e
     except hk.FactorError as e:
         raise StructureError(f"{what}: {e}") from e
 
-    if "coherence" in res.extra:
-        _warn_cancelled(what, res.extra["coherence"])
-
-    if not rows:
+    if not stacked:
         return res
 
-    kron = {b: replace(k, a=k.a * rows.get(b, 1)) for b, k in res.kron.items()}
+    # hessiankit averages A over an example's rows; Curvlinops 3.0.1 adds each in full.
+    kron = {b: replace(k, a=k.a * stacked.get(b, 1)) for b, k in res.kron.items()}
 
     return replace(res, kron=kron)
 
