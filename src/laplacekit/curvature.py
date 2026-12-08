@@ -59,7 +59,7 @@ from laplacekit.core import (
     static,
     tree_map,
 )
-from laplacekit.kfac import KFAC, Fisher, _check_fisher, _check_mc
+from laplacekit.kfac import EKFAC, KFAC, Fisher, _check_fisher, _check_mc
 from laplacekit.likelihoods import _can_mask
 
 D = TypeVar("D", infer_variance=True)
@@ -70,6 +70,7 @@ __all__ = [
     "DenseGGN",
     "DenseHessian",
     "DiagGGN",
+    "EKFAC",
     "Fisher",
     "KFAC",
     "LowRankGGN",

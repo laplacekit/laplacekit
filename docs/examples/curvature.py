@@ -205,6 +205,29 @@ fit(
 fit("KFAC", hessian_approx=lk.KFAC(), subset=lk.subsets.all)
 
 # %% [markdown]
+# ## Eigenvalue-corrected KFAC
+#
+# KFAC takes both its eigenbasis $Q_B \otimes Q_A$ and its eigenvalues $\beta \otimes \alpha$ from the two factors.
+# EKFAC (George et al., 2018[^george2018]) keeps the basis and fits the eigenvalues again, in a second pass over the data.
+# Along each direction $q_{jk} = q_{B,j} \otimes q_{A,k}$ of the basis, it takes the curvature of the layer's block:
+#
+# $$
+#   s_{jk} = q_{jk}^\top G_l \, q_{jk}
+#     = \frac{1}{N} \sum_{i=1}^N \sum_{c=1}^C \big( q_{B,j}^\top g_{ic} \big)^2 \big( a_i^\top q_{A,k} \big)^2 .
+# $$
+#
+# For a convolution, the gradient $g_{ic} a_i^\top$ is summed over the positions before it is squared.
+# The $s_{jk}$ are the diagonal of $G_l$ in KFAC's basis.
+# Of all the matrices with eigenvectors $Q_B \otimes Q_A$, the one with eigenvalues $s$ is the closest to $G_l$ in Frobenius norm, and $B \otimes A$ is one of those matrices.
+# The result is still a `KronEigenbasis`, so the prior, the log-determinant and the predictive work as they do for KFAC.
+# It has no Kronecker factors, though, so `lk.priors.KronSum` can't use it as the prior of a later fit.
+# `lk.EKFAC` takes the same options as `lk.KFAC`, and both passes use them.
+# Both fits are on all layers, so we can compare their $\log Z$.
+
+# %%
+fit("EKFAC", hessian_approx=lk.EKFAC(), subset=lk.subsets.all)
+
+# %% [markdown]
 # ## The empirical Fisher
 #
 # The GGN needs the output Hessian $H_i$.
@@ -464,6 +487,7 @@ plotted = [
     "Diag",
     "DenseGGN (last layer)",
     "KFAC",
+    "EKFAC",
     "KFAC (empirical)",
     "LowRankGGN",
 ]
@@ -549,6 +573,7 @@ print(lk.curvature.default(params, caps, likelihood=lik))
 # |---|---|---|
 # | `subset=lk.subsets.all` | The predictive stays close to the MAP network where it shouldn't, e.g., on corrupted inputs. | The last-layer curve stays close to the MAP one at every noise level. The all-layer fits come down further. |
 # | `hessian_approx=lk.KFAC()` | The default's dense blocks are too slow or too large. KFAC keeps two small factors per layer. | All-layer KFAC gives a lower $\log Z$ than the default curvature on all layers, a mix of dense blocks and KFAC. |
+# | `hessian_approx=lk.EKFAC()` | KFAC fits, and a second pass over the data is affordable. It keeps KFAC's eigenbasis and fits the eigenvalues to the GGN. | On all layers, next to KFAC: same parameters, so their $\log Z$ compare directly. |
 # | `hessian_approx=lk.DenseGGN()` | The subset is small, up to a few thousand parameters. It is the exact GGN. | The last layer's $330 \times 330$ block. The default already picks it for blocks of at most 4096 parameters. |
 # | `hessian_approx=lk.DenseGGN(joint=True)` | The subset spans several layers, is small enough for one dense matrix, and the correlations between layers matter. | On the convolutions and the output layer, it has a higher $\log Z$ than the dense GGN per block, which is above the diagonal. |
 # | `hessian_approx=lk.LowRankGGN(rank=r)` | We want correlations between all layers, and $d (r + 10)$ numbers fit in memory. Its $\log Z$ is biased upward. | Rank 100 on all weights has the highest all-layer $\log Z$ and the least confident predictions. |
@@ -563,6 +588,8 @@ print(lk.curvature.default(params, caps, likelihood=lik))
 # [^martens2015]: Martens, J., & Grosse, R. (2015). Optimizing neural networks with Kronecker-factored approximate curvature. *ICML*. <https://arxiv.org/abs/1503.05671>
 #
 # [^ritter2018]: Ritter, H., Botev, A., & Barber, D. (2018). A scalable Laplace approximation for neural networks. *ICLR*. <https://openreview.net/forum?id=Skdvd2xAZ>
+#
+# [^george2018]: George, T., Laurent, C., Bouthillier, X., Ballas, N., & Vincent, P. (2018). Fast approximate natural gradient descent in a Kronecker-factored eigenbasis. *NeurIPS*. <https://arxiv.org/abs/1806.03884>
 #
 # [^kunstner2019]: Kunstner, F., Balles, L., & Hennig, P. (2019). Limitations of the empirical Fisher approximation for natural gradient descent. *NeurIPS*. <https://arxiv.org/abs/1905.12558>
 #

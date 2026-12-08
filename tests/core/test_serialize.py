@@ -83,7 +83,9 @@ def _assert_same_predictions(a: lk.LaplacePosterior, b: lk.LaplacePosterior) -> 
 
 
 @pytest.mark.parametrize(
-    "approx", [lk.DiagGGN(), lk.DenseGGN(), lk.KFAC(), lk.LowRankGGN(rank=3)], ids=repr
+    "approx",
+    [lk.DiagGGN(), lk.DenseGGN(), lk.KFAC(), lk.EKFAC(), lk.LowRankGGN(rank=3)],
+    ids=repr,
 )
 def test_round_trip_laplace_posterior(approx) -> None:
     model = _mlp()

@@ -1,4 +1,4 @@
-r"""KFAC on hessiankit.
+r"""KFAC and EKFAC on hessiankit.
 
 hessiankit computes the Kronecker factors of each Linear and Conv2d layer per batch, with
 hooks on the layers and the gradients from autograd. They are per-batch sums, which add
@@ -8,6 +8,9 @@ By default the factors are those of Curvlinops 3.0.1 (KFAC-expand, every positio
 input factor, one gradient factor for a grouped convolution), so the numbers are those of
 laplacekit 1.4, except for a Conv2d with a `padding_mode` other than zeros, whose patches
 are now padded as the layer pads them. `form` and `input_positions` choose otherwise.
+
+EKFAC runs KFAC, then a second pass that takes the curvature's diagonal in KFAC's
+eigenbasis.
 """
 
 import math
@@ -18,23 +21,28 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypeAliasType
 
-from laplacekit._hessiankit import hk_output_mask, kfac_factors, layer_refusal, run
+from laplacekit._hessiankit import Factors, hk_output_mask, kfac_factors, layer_refusal, run
 from laplacekit.core import (
     Batch,
     BlockDiag,
     Capabilities,
     CapabilityError,
+    Done,
     FitContext,
     KronEigenbasis,
     Likelihood,
     Params,
+    Pass,
     Requirements,
     StructureError,
+    SumStat,
     added_leaf,
     added_static,
+    chain,
     check_likelihood,
     position_mask,
     pytree,
+    replace,
     spawn_generator,
     stat_dtype,
     static,
@@ -43,7 +51,7 @@ from laplacekit.core import (
 )
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian, _can_mask
 
-__all__ = ["KFAC", "Fisher", "KronStat"]
+__all__ = ["EKFAC", "KFAC", "Fisher", "KronStat"]
 
 _FORMS = ("expand", "reduce")
 _POSITIONS = ("all", "support")
@@ -73,6 +81,16 @@ def _check_mc(method: object, fisher: str, mc_samples: int | None) -> None:
 
     if mc_samples is not None and mc_samples < 1:
         raise ValueError(f"{name} needs mc_samples >= 1, got {mc_samples}")
+
+
+def _check_form(method: object, form: str, positions: str) -> None:
+    name = type(method).__name__
+
+    if isinstance(form, bool) or form not in _FORMS:
+        raise ValueError(f'{name} takes form="expand" or "reduce", got {form!r}')
+
+    if isinstance(positions, bool) or positions not in _POSITIONS:
+        raise ValueError(f'{name} takes input_positions="all" or "support", got {positions!r}')
 
 
 @pytree
@@ -320,6 +338,67 @@ def _d_in(bias: bool, w_shape: tuple[int, ...]) -> int:
     return math.prod(w_shape[1:]) + int(bias)
 
 
+def _output_factors(
+    method: "KFAC", params: Params, batch: Batch, generator: torch.Generator, ctx: FitContext
+) -> tuple[Factors, tuple[Tensor, tuple[int, ...]] | None]:
+    """The output factors of a batch for `method`'s Fisher, and the likelihood's mask.
+
+    With `"mc"`, the draws come from a generator seeded by one draw from `generator`.
+    """
+
+    empirical = method.fisher == "empirical"
+
+    if batch.weights is not None and bool((batch.weights < 0).any()):
+        raise ValueError("Batch.weights must be non-negative")
+
+    if empirical and batch.targets is None:
+        raise CapabilityError(
+            f"{type(method).__name__}(fisher='empirical') needs targets, but the batch has none"
+        )
+
+    lik = ctx.likelihood
+    targets = cast(Tensor | None, batch.targets)
+    keep = mask = None
+
+    if _can_mask(lik):
+        with torch.no_grad():
+            f = ctx.model(params, batch.inputs)
+
+        keep = position_mask(lik, f, batch.inputs, targets=targets)
+        mask = None if keep is None else hk_output_mask(lik, f, keep)
+
+    if empirical:
+        y = cast(Tensor, targets)
+
+        if isinstance(lik, Bernoulli):
+            lik.check_targets(y)  # `update` may be called outside the fit's check
+        elif isinstance(lik, Categorical) and keep is not None:
+            # Masked positions may hold any label (255, -100); hessiankit range-checks
+            # every target, so they become class 0, which the mask leaves out.
+            y = torch.where(keep, y, 0)
+
+        targets = y
+
+    p = _first(params)
+    draws = spawn_generator(generator, device=p.device) if method.fisher == "mc" else None
+
+    def factors(f: Tensor):
+        return kfac_factors(lik, f, method.fisher, method.mc_samples or 1, draws, targets)
+
+    return factors, mask
+
+
+def _batch_weight(batch: Batch, like: Tensor) -> Tensor:
+    """The batch's total weight, in `like`'s dtype and on its device."""
+
+    if batch.weights is None:
+        return torch.tensor(float(batch.size), dtype=like.dtype, device=like.device)
+
+    # Summed where the weights are, in the statistic's dtype: a float16 sum can overflow,
+    # and a float64 tensor can't go to MPS.
+    return batch.weights.detach().sum(dtype=like.dtype).to(like.device)
+
+
 @pytree
 class KFAC:
     r"""Kronecker-factored GGN per Linear / Conv2d layer, computed by hessiankit.
@@ -436,13 +515,7 @@ class KFAC:
         _check_fisher(self, self.fisher)
         _check_mc(self, self.fisher, self.mc_samples)
 
-        if isinstance(self.form, bool) or self.form not in _FORMS:
-            raise ValueError(f'KFAC takes form="expand" or "reduce", got {self.form!r}')
-
-        if isinstance(self.input_positions, bool) or self.input_positions not in _POSITIONS:
-            raise ValueError(
-                f'KFAC takes input_positions="all" or "support", got {self.input_positions!r}'
-            )
+        _check_form(self, self.form, self.input_positions)
 
     @staticmethod
     def supports(
@@ -617,42 +690,7 @@ class KFAC:
                 weights don't fit the batch, or a mask doesn't fit a layer's positions.
         """
 
-        empirical = self.fisher == "empirical"
-
-        if batch.weights is not None and bool((batch.weights < 0).any()):
-            raise ValueError("Batch.weights must be non-negative")
-
-        if empirical and batch.targets is None:
-            raise CapabilityError("KFAC(fisher='empirical') needs targets, but the batch has none")
-
-        lik = ctx.likelihood
-        targets = cast(Tensor | None, batch.targets)
-        keep = mask = None
-
-        if _can_mask(lik):
-            with torch.no_grad():
-                f = ctx.model(params, batch.inputs)
-
-            keep = position_mask(lik, f, batch.inputs, targets=targets)
-            mask = None if keep is None else hk_output_mask(lik, f, keep)
-
-        if empirical:
-            y = cast(Tensor, targets)
-
-            if isinstance(lik, Bernoulli):
-                lik.check_targets(y)  # `update` may be called outside the fit's check
-            elif isinstance(lik, Categorical) and keep is not None:
-                # Masked positions may hold any label (255, -100); hessiankit range-checks
-                # every target, so they become class 0, which the mask leaves out.
-                y = torch.where(keep, y, 0)
-
-            targets = y
-
-        p = _first(params)
-        draws = spawn_generator(generator, device=p.device) if self.fisher == "mc" else None
-
-        def factors(f: Tensor):
-            return kfac_factors(lik, f, self.fisher, self.mc_samples or 1, draws, targets)
+        factors, mask = _output_factors(self, params, batch, generator, ctx)
 
         blocks = list(stat.a)
         res = run(
@@ -687,12 +725,7 @@ class KFAC:
             a[b] = stat.a[b] + la.to(dtype)
             g[b] = stat.g[b] + layer.g.to(dtype)
 
-        if batch.weights is None:
-            every = torch.tensor(float(batch.size), dtype=dtype, device=stat.weight.device)
-        else:
-            # Summed where the weights are, in the statistic's dtype: a float16 sum can
-            # overflow, and a float64 tensor can't go to MPS.
-            every = batch.weights.detach().sum(dtype=dtype).to(stat.weight.device)
+        every = _batch_weight(batch, stat.weight)
 
         return KronStat(a, g, stat.weight + every, stat.shapes, stat.kept_weight + total.to(dtype))
 
@@ -764,5 +797,202 @@ class KFAC:
                 w_shape,
                 (zeros[0], zeros[:, 0], zeros.new_zeros(())),
             )
+
+        return BlockDiag(blocks)
+
+
+@pytree
+class EKFAC:
+    r"""Eigenvalue-corrected KFAC (George et al., 2018): KFAC's eigenbasis, refitted eigenvalues.
+
+    ```python
+    post = lk.laplace(model, loader, lk.Categorical(), hessian_approx=lk.EKFAC())
+    ```
+
+    It takes two passes over the data. The first is `KFAC` with the same options, and its
+    factors give the eigenbasis $Q = Q_G \otimes Q_A$ per layer. The second keeps $Q$ and
+    replaces KFAC's eigenvalues $\lambda_G \lambda_A^\top$ by the diagonal of the curvature
+    in that basis,
+
+    $$S = \frac{1}{W} \sum_n w_n \sum_c \big(Q_G^\top D_{n,c} Q_A\big)^{\odot 2}, \qquad
+    D_{n,c} = \sum_t d_{n,t,c} \, x_{n,t}^\top,$$
+
+    with $D_{n,c}$ the gradient of example $n$ along output factor $c$, on the weight and
+    bias folded into one matrix, and the rest as in `KFAC`. $S$ is the diagonal of
+    $Q^\top \bar{C} Q$ for the layer's block $\bar{C}$ of the GGN (or of the Fisher that
+    `fisher` picks), so of the matrices with eigenvectors $Q$ it is the closest to
+    $\bar{C}$ in Frobenius norm. KFAC's is one of those matrices. `form` and
+    `input_positions` shape the first pass only: the second sums each example's gradient
+    over its positions before squaring.
+
+    EKFAC fits what KFAC fits and refuses what KFAC refuses, in the first pass, before any
+    data. With `"mc"`, each pass draws its own targets from the fit's generator, so a fit
+    with the same generator gives the same result. The default `hessian_approx` never
+    picks EKFAC.
+
+    The result holds a `KronEigenbasis` per layer with no Kronecker factors
+    (`factors=()`), so `lk.priors.KronSum` can't take an EKFAC posterior. In a fit by
+    hand, the eigenvalues are differentiable in the params with the basis held fixed.
+
+    Args:
+        fisher: As in `KFAC`, for both passes.
+        mc_samples: As in `KFAC`, for both passes.
+        form: As in `KFAC`, for the first pass.
+        input_positions: As in `KFAC`, for the first pass.
+
+    Raises:
+        ValueError: An option `KFAC` refuses.
+    """
+
+    fisher: Fisher = static(default="exact")
+    mc_samples: int | None = static(default=None)
+    form: Literal["expand", "reduce"] = static(default="expand")
+    input_positions: Literal["all", "support"] = static(default="all")
+
+    def __post_init__(self) -> None:
+        _check_fisher(self, self.fisher)
+        _check_mc(self, self.fisher, self.mc_samples)
+        _check_form(self, self.form, self.input_positions)
+
+    @staticmethod
+    def supports(
+        likelihood: Likelihood | None,
+        /,
+        caps: Capabilities | None = None,
+        names: Iterable[str] = (),
+    ) -> bool:
+        """Whether EKFAC can fit `likelihood` on the parameters `names`: as `KFAC.supports`.
+
+        Args:
+            likelihood: The likelihood, or None to skip its check.
+            caps: The probe's capabilities, or None to skip the checks that read them.
+            names: Parameter names.
+
+        Returns:
+            What `KFAC.supports` returns.
+        """
+
+        return KFAC.supports(likelihood, caps, names)
+
+    @property
+    def _kfac(self) -> KFAC:
+        return KFAC(self.fisher, self.mc_samples, self.form, self.input_positions)
+
+    @property
+    def requires(self) -> Requirements:
+        """What `KFAC` with the same `fisher` requires."""
+
+        return self._kfac.requires
+
+    def plan(self, params: Params, ctx: FitContext, /) -> Pass[BlockDiag[KronEigenbasis]]:
+        """`KFAC`, then the curvature's diagonal in its eigenbasis.
+
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            The first pass. Its `init` raises what `KFAC.init` raises.
+        """
+
+        kfac = self._kfac
+
+        def then(basis: BlockDiag[KronEigenbasis]) -> Pass[BlockDiag[KronEigenbasis]]:
+            return chain(_Corrected(kfac, basis), then=Done)
+
+        return chain(kfac, then=then)
+
+    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[KronEigenbasis]:
+        """Identity eigenbases with zero eigenvalues and no Kronecker factors.
+
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            A zero operator with the structure the second pass returns.
+
+        Raises:
+            CapabilityError: There are no parameters, or a block has no weight in the
+                subset.
+        """
+
+        blocks = self._kfac.template(params, ctx).blocks
+
+        return BlockDiag({b: replace(op, factors=()) for b, op in blocks.items()})
+
+
+@pytree
+class _Corrected:
+    """EKFAC's second pass: the curvature's diagonal in the eigenbases of `basis`.
+
+    Its statistic holds, per block, the sum of the squared gradients in the basis,
+    `[out, in (+1)]`, and the weight of every example.
+    """
+
+    kfac: KFAC = static()
+    basis: BlockDiag[KronEigenbasis]
+
+    @property
+    def requires(self) -> Requirements:
+        return self.kfac.requires
+
+    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
+        p = _first(params)
+        dtype = stat_dtype(p.dtype)
+        sums = {b: torch.zeros_like(op.evals, dtype=dtype) for b, op in self.basis.blocks.items()}
+
+        return SumStat(sums, torch.zeros((), dtype=dtype, device=p.device))
+
+    def update(
+        self,
+        stat: SumStat,
+        params: Params,
+        batch: Batch,
+        generator: torch.Generator,
+        ctx: FitContext,
+        /,
+    ) -> SumStat:
+        factors, mask = _output_factors(self.kfac, params, batch, generator, ctx)
+
+        # The basis is held fixed: an eigenvector's gradient is unbounded where eigenvalues
+        # repeat, as the zero ones of a rank-deficient factor do.
+        blocks = self.basis.blocks
+        qa = {b: op.evecs_a.detach() for b, op in blocks.items()}
+        qg = {b: op.evecs_g.detach() for b, op in blocks.items()}
+
+        res = run(
+            ctx,
+            params,
+            batch,
+            factors,
+            blocks=list(blocks),
+            what="EKFAC",
+            output_mask=mask,
+            ekfac=(qa, qg),
+        )
+
+        sums: dict[str, Tensor] = {}
+
+        for b, op in blocks.items():
+            s = res.ekfac[b].scale
+
+            # A layer with a bias gets its column even when the subset leaves the bias out.
+            if s.shape[-1] != op.evals.shape[-1]:
+                s = s[:, :-1]
+
+            sums[b] = stat.sum[b] + s.to(stat.weight.dtype)
+
+        return SumStat(sums, stat.weight + _batch_weight(batch, stat.weight))
+
+    def finalize(self, stat: SumStat, /) -> BlockDiag[KronEigenbasis]:
+        if bool(stat.weight == 0):
+            raise ValueError("cannot finalize: total weight is zero")
+
+        blocks: dict[str, KronEigenbasis] = {}
+
+        for b, op in self.basis.blocks.items():
+            evals = (stat.sum[b] / stat.weight).to(op.evals.dtype)
+            blocks[b] = KronEigenbasis(op.evecs_a, op.evecs_g, evals, op.has_bias, op.weight_shape)
 
         return BlockDiag(blocks)

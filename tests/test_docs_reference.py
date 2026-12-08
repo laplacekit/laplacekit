@@ -59,6 +59,7 @@ def page(name: str) -> str:
     ("name", "signature"),
     [
         ("KFAC", "KFAC(fisher='exact', mc_samples=None, form='expand', input_positions='all')"),
+        ("EKFAC", "EKFAC(fisher='exact', mc_samples=None, form='expand', input_positions='all')"),
         ("DiagGGN", "DiagGGN(fisher='exact', mc_samples=None, observed=False)"),
         ("MC", "MC(n_samples=100)"),
         ("LowRankGGN", "LowRankGGN(rank"),
