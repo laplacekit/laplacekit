@@ -2740,11 +2740,13 @@ def test_hooked_diag_sends_an_embedding_to_autograd(hk_blocks):
 
     assert ctx.caps.hooked == {"lin"}
 
-    got = DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs))
-    want = _autograd({}).finalize(fold(_autograd({}), params, ctx, bs))
+    op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs))
+    full, names = exact_ggn(ctx, params, x)
 
     assert set(hk_blocks) == {("lin",)}
-    _assert_same_diag(got, want)
+
+    for b, s in block_slices(ctx, names).items():
+        torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)
 
     caps = lk.replace(ctx.caps, vjp=False)
     picked = lk.curvature.default(params, caps, likelihood=lik).by_block(["emb", "lin"])
