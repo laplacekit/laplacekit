@@ -406,7 +406,8 @@ def test_per_block_requires_merges_members():
 
     req = core.per_block({"0": KFAC(), "*": DiagGGN()}).requires
 
-    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv2d) and req.weights
+    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv1d, nn.Conv2d)
+    assert req.weights
 
 
 class _TwoPass:
@@ -2497,6 +2498,37 @@ class _Mixed(nn.Module):
         return self.lin(x) + self.shift
 
 
+class _Norms(nn.Module):
+    """Conv1d, GroupNorm and BatchNorm1d on `[N, C, L]`, LayerNorm and RMSNorm on `[N, L, C]`,
+    with random affine weights and running statistics."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.conv = nn.Conv1d(2, 4, 3, padding=1)
+        self.group = nn.GroupNorm(2, 4)
+        self.batch = nn.BatchNorm1d(4)
+        self.layer = nn.LayerNorm(4)
+        self.rms = nn.RMSNorm(4)
+        self.head = nn.Linear(20, 3)
+
+        with torch.no_grad():
+            for m in (self.group, self.batch, self.layer, self.rms):
+                m.weight.normal_(1, 0.3)
+
+                if getattr(m, "bias", None) is not None:
+                    m.bias.normal_(0, 0.3)
+
+            self.batch.running_mean.normal_()
+            self.batch.running_var.uniform_(0.5, 2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = torch.tanh(self.batch(self.group(self.conv(x))))
+        h = self.rms(torch.tanh(self.layer(h.transpose(1, 2))))
+
+        return self.head(h.flatten(1))
+
+
 def _hooked_net(net: str):
     """A float64 model in eval mode, a Categorical, inputs and labels."""
 
@@ -2514,6 +2546,9 @@ def _hooked_net(net: str):
             nn.Linear(16, 3),
         )
         x, y = torch.randn(12, 2, 6, 6), torch.randint(0, 3, (12,))
+    elif net == "norms":
+        model = _Norms()
+        x, y = torch.randn(12, 2, 5), torch.randint(0, 3, (12,))
     elif net == "seq":
         model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3))
         x, y = torch.randn(12, 5, 4), torch.randint(0, 3, (12, 5))
@@ -2577,11 +2612,17 @@ def hk_blocks(monkeypatch):
     return calls
 
 
-_HOOKED = {"mlp": ("0", "2"), "cnn": ("0", "2", "4"), "seq": ("0", "2"), "mixed": ("lin",)}
+_HOOKED = {
+    "mlp": ("0", "2"),
+    "cnn": ("0", "2", "4"),
+    "norms": ("conv", "group", "batch", "layer", "rms", "head"),
+    "seq": ("0", "2"),
+    "mixed": ("lin",),
+}
 
 
 @pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
-@pytest.mark.parametrize("net", ["mlp", "cnn", "seq", "mixed"])
+@pytest.mark.parametrize("net", ["mlp", "cnn", "norms", "seq", "mixed"])
 def test_hooked_diag_equals_autograd(opts, net, hk_blocks):
     model, lik, x, y = _hooked_net(net)
     ctx, params = _probed(model, lik, x, y)
@@ -2595,14 +2636,14 @@ def test_hooked_diag_equals_autograd(opts, net, hk_blocks):
     _assert_same_diag(got, want)
 
 
-@pytest.mark.parametrize("net", ["mlp", "cnn", "seq"])
+@pytest.mark.parametrize("net", ["mlp", "cnn", "norms", "seq"])
 def test_hooked_diag_equals_the_dense_ggn(net, hk_blocks):
     model, lik, x, y = _hooked_net(net)
     ctx, params = _probed(model, lik, x, y)
     full, names = exact_ggn(ctx, params, x)
     op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y)))
 
-    assert hk_blocks
+    assert set(hk_blocks) == {_HOOKED[net]}
 
     for b, s in block_slices(ctx, names).items():
         torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)

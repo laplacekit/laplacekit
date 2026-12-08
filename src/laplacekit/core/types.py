@@ -257,16 +257,22 @@ class Capabilities:
             `autograd.Function` that has none.
         jvp: `torch.func.jvp` works.
         vmap: `torch.func.vmap` works.
-        hooked_types: Module type of each Linear and Conv2d module whose forward hook
-            fired in the probe.
+        hooked_types: Module type of each hooked module whose forward hook fired in the
+            probe. The probe hooks `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, `nn.LayerNorm`,
+            `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d`, and their
+            subclasses. It skips a BatchNorm in training mode or without running
+            statistics, since the batch's statistics couple the examples.
         hooked_calls: Number of forward calls of each module in `hooked_types`. A layer
             used twice (shared weights) has 2.
         hooked_ndim: Number of dims of the first input of each module in `hooked_types`,
             batch axis included, at its first call.
         hooked_positions: Positions per example of each module in `hooked_types`, at its
-            first call. For a Linear, the product of its input's middle dims (1 for an
-            `[N, D]` input, `T` for `[N, T, D]`); for a Conv2d, the height times the width
-            of its output.
+            first call. For a Linear, LayerNorm or RMSNorm, the product of its input's
+            middle dims, before the normalized ones (1 for an `[N, D]` input, `T` for
+            `[N, T, D]`). For a Conv1d, the length of its output; for a Conv2d, the height
+            times the width. For a GroupNorm or BatchNorm, the product of its input's dims
+            after the channels. Not recorded for an input of another shape (a Conv2d on
+            `[C, H, W]`, say).
         hooked_rows: Rows per example of each module in `hooked_types`, at its first call:
             the first dim of its input over the outputs' batch size. 1 for most models; 2
             for a model that runs both sides of a pair through one call, stacked on dim 0.
@@ -275,10 +281,10 @@ class Capabilities:
             Nor when a forward on one example gives another number: a layer on
             `[T, N, D]` (sequence first) or on `[2, N, D]` (the sides of a pair stacked on
             a new dim 0). The probe runs that forward for layers with several rows per
-            example and for Linears on 3 or more dims; when it fails, the layers it didn't
-            reach get no entry, and `failures["hooked_rows"]` holds the error. A probe on
-            one example can't tell rows per example from a fixed dim 0, so it records only
-            the layers with one row.
+            example and for Linears, LayerNorms and RMSNorms on 3 or more dims; when it
+            fails, the layers it didn't reach get no entry, and `failures["hooked_rows"]`
+            holds the error. A probe on one example can't tell rows per example from a
+            fixed dim 0, so it records only the layers with one row.
         output_positions: Positions per example of the outputs: the entries of f without
             the likelihood's event axes (`HasEventAxes`), divided by the examples. `None`
             when not probed, when the likelihood doesn't give its event axes, or when the

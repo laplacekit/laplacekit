@@ -329,7 +329,7 @@ except AssertionError as e:
 #
 # ## Requirements and capabilities
 #
-# Before any data is read, `lk.core.probe` runs the model on two examples and records what works: `vjp`, `jvp` and `vmap` through `torch.func`, the VJP of a VJP (`vjp_twice`, which fused attention kernels lack), and which `Linear` and `Conv2d` modules fire their forward hooks.
+# Before any data is read, `lk.core.probe` runs the model on two examples and records what works: `vjp`, `jvp` and `vmap` through `torch.func`, the VJP of a VJP (`vjp_twice`, which fused attention kernels lack), and which `Linear`, `Conv1d`, `Conv2d` and norm-layer modules fire their forward hooks.
 # The result is a `Capabilities` object.
 # A curvature states what it needs as a `Requirements` object in `requires`, e.g., `Requirements(vjp=True, vmap=True)`.
 # If the probe didn't find something the curvature requires, the fit raises `CapabilityError` naming the missing capability, before the first batch.

@@ -211,10 +211,35 @@ def _linear_or_conv2d(model: nn.Module) -> set[str]:
     return _names(model, lambda _, m: isinstance(m, nn.Linear | nn.Conv2d))
 
 
-def _unhookable(model: nn.Module) -> set[str]:
-    """GPT-2's `Conv1D` layers and Mamba's `dt_proj`, which KFAC hooks can't see."""
+_HOOKED = (
+    nn.Linear,
+    nn.Conv1d,
+    nn.Conv2d,
+    nn.LayerNorm,
+    nn.RMSNorm,
+    nn.GroupNorm,
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+)
 
-    return _names(model, lambda n, m: isinstance(m, Conv1D) or n.endswith(".dt_proj"))
+
+def _hooked_types(model: nn.Module) -> set[str]:
+    """Modules of a type hessiankit has a rule for, with parameters."""
+
+    return _names(model, lambda _, m: isinstance(m, _HOOKED) and len(m._parameters) > 0)
+
+
+def _unhookable(model: nn.Module) -> set[str]:
+    """GPT-2's `Conv1D` layers and Mamba's `dt_proj` and `conv1d`, which hooks can't see.
+
+    Mamba uses the weights of the last two without calling the modules.
+    """
+
+    return _names(
+        model,
+        lambda n, m: isinstance(m, Conv1D) or n.endswith((".dt_proj", ".mixer.conv1d")),
+    )
 
 
 @pytest.mark.parametrize("name", list(CASES))
@@ -237,15 +262,17 @@ def test_probe_matches_measured_table(name):
     unhookable = _unhookable(case.model)
 
     assert not caps.hooked & unhookable
-    # Every Linear and Conv2d is hooked, except Mamba's dt_proj.
-    assert caps.hooked == _linear_or_conv2d(case.model) - unhookable
+    # Every layer of a hooked type is hooked, except Mamba's dt_proj and conv1d.
+    assert caps.hooked == _hooked_types(case.model) - unhookable
 
 
 def test_unhookable_layers_exist():
     """The exclusions above are not vacuous."""
 
     assert len(_unhookable(gpt2().model)) == 8  # c_attn, c_proj, c_fc, mlp.c_proj per layer
-    assert _unhookable(mamba().model) == {f"backbone.layers.{i}.mixer.dt_proj" for i in (0, 1)}
+    assert _unhookable(mamba().model) == {
+        f"backbone.layers.{i}.mixer.{m}" for i in (0, 1) for m in ("dt_proj", "conv1d")
+    }
 
 
 @pytest.mark.parametrize("name", list(CASES))

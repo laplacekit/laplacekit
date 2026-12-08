@@ -14,7 +14,7 @@ from typing import Literal, cast
 
 import hessiankit as hk
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from laplacekit.core import (
     Batch,
@@ -37,6 +37,9 @@ from laplacekit.core import (
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
 
 Kind = Literal["exact", "mc", "empirical"]
+
+RULES: frozenset[type[nn.Module]] = frozenset(hk.DEFAULT_RULES)
+"""The layer types hessiankit has a rule for; the probe hooks the same ones."""
 
 
 def layer_refusal(block: str, caps: Capabilities, *, rows: bool) -> str | None:

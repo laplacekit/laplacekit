@@ -245,7 +245,7 @@ def test_hooked_skips_layer_used_without_call() -> None:
     assert "proj" in str(e.value) and "fc" not in str(e.value).replace("KFAC", "")
 
 
-def test_hooked_only_linear_and_conv_with_custom_param() -> None:
+def test_hooked_layers_with_custom_param() -> None:
     class Mixed(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -258,7 +258,7 @@ def test_hooked_only_linear_and_conv_with_custom_param() -> None:
 
     caps = probe(ModelFn.from_module(Mixed()), Gauss(), _batch())
 
-    assert caps.hooked == frozenset({"lin"})
+    assert caps.hooked == frozenset({"lin", "norm"})
 
     with pytest.raises(CapabilityError) as e:
         caps.check(Requirements(hooks=(nn.Linear,)), "KFAC", blocks=["lin", "scale", "norm"])
@@ -276,6 +276,111 @@ def test_hooked_conv2d_and_type_filter() -> None:
 
     with pytest.raises(CapabilityError, match="0"):
         caps.check(Requirements(hooks=(nn.Linear,)), "KFAC", blocks=["0", "2"])
+
+
+class _Norms(nn.Module):
+    """Conv1d, GroupNorm and BatchNorm1d on `[N, C, L]`, LayerNorm and RMSNorm on `[N, L, C]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.conv = nn.Conv1d(2, 4, 3, stride=2, padding=1)
+        self.group = nn.GroupNorm(2, 4)
+        self.batch = nn.BatchNorm1d(4)
+        self.layer = nn.LayerNorm(4)
+        self.rms = nn.RMSNorm(4)
+        self.head = nn.Linear(12, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = torch.tanh(self.batch(self.group(self.conv(x))))
+        h = self.rms(torch.tanh(self.layer(h.transpose(1, 2))))
+
+        return self.head(h.flatten(1))
+
+
+def test_hooked_types_are_those_hessiankit_has_rules_for() -> None:
+    """A guard: when hessiankit adds a layer rule, the probe must learn to record it."""
+
+    from laplacekit._hessiankit import hk
+    from laplacekit.core.probe import _HOOKED
+
+    assert set(_HOOKED) == set(hk.DEFAULT_RULES)
+
+
+def test_hooked_norms_and_conv1d_positions_are_hessiankit_s() -> None:
+    """Each layer's positions per example are the `T` of hessiankit's rule for it."""
+
+    from laplacekit._hessiankit import hk
+
+    m = _Norms().eval()
+    x = torch.randn(4, 2, 6)
+    caps = probe(ModelFn.from_module(m), Categorical(), Batch(x, torch.randint(0, 3, (4,))))
+
+    seen: dict[str, Tensor] = {}
+    handles = [
+        mod.register_forward_pre_hook(lambda _, a, n=n: seen.setdefault(n, a[0][:2]))
+        for n, mod in m.named_children()
+    ]
+
+    with torch.no_grad():
+        m(x)
+
+    for h in handles:
+        h.remove()
+
+    assert caps.hooked_types == {n: type(mod) for n, mod in m.named_children()}
+    assert caps.hooked_calls == dict.fromkeys(caps.hooked_types, 1)
+    assert caps.hooked_rows == dict.fromkeys(caps.hooked_types, 1)
+
+    for n, mod in m.named_children():
+        t = hk.DEFAULT_RULES[type(mod)].inputs(mod, seen[n]).shape[1]
+
+        assert caps.hooked_positions[n] == t, n
+
+    assert caps.hooked_positions == {
+        "conv": 3,
+        "group": 3,
+        "batch": 3,
+        "layer": 3,
+        "rms": 3,
+        "head": 1,
+    }
+
+
+def test_hooked_skips_batch_norm_on_batch_statistics() -> None:
+    """A BatchNorm in training mode, or without running statistics, couples the examples."""
+
+    m = nn.Sequential(nn.Linear(3, 4), nn.BatchNorm1d(4), nn.Linear(4, 2))
+    batch = _batch()
+
+    assert probe(ModelFn.from_module(m.train()), Gauss(), batch).hooked == {"0", "2"}
+    assert probe(ModelFn.from_module(m.eval()), Gauss(), batch).hooked == {"0", "1", "2"}
+
+    m[1] = nn.BatchNorm1d(4, track_running_stats=False)
+
+    assert probe(ModelFn.from_module(m.eval()), Gauss(), batch).hooked == {"0", "2"}
+
+
+def test_hooked_positions_only_for_inputs_the_layer_s_rule_takes() -> None:
+    """A LayerNorm on one example's `[D]`, with no batch axis, gets no positions."""
+
+    class Whole(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+
+            self.lin = nn.Linear(3, 2)
+            self.norm = nn.LayerNorm(2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            h = self.lin(x)
+
+            return h + self.norm(h[0])
+
+    batch = Batch(inputs=torch.randn(4, 3), targets=torch.randn(4, 2))
+    caps = probe(ModelFn.from_module(Whole()), Gauss(), batch)
+
+    assert caps.hooked == {"lin", "norm"}
+    assert "norm" not in caps.hooked_positions and caps.hooked_positions["lin"] == 1
 
 
 def test_hooked_calls_count_each_forward() -> None:
@@ -402,12 +507,13 @@ class _FixedDim0(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
+        self.norm = nn.LayerNorm(3)
         self.sides = nn.Linear(3, 4)
         self.seq = nn.Linear(3, 4)
         self.head = nn.Linear(4, 2)
 
     def forward(self, x: Tensor) -> Tensor:
-        sides = self.sides(torch.stack([x[:, 0], x[:, 1]])).sum(0)
+        sides = self.sides(self.norm(torch.stack([x[:, 0], x[:, 1]]))).sum(0)
         seq = self.seq(x.transpose(0, 1)).mean(0)
 
         return self.head(torch.tanh(sides + seq))
@@ -419,7 +525,7 @@ def test_hooked_rows_skip_a_dim_0_fixed_at_the_probes_examples() -> None:
 
     caps = probe(ModelFn.from_module(_FixedDim0()), Gauss(), _batch((4, 2, 3)))
 
-    assert caps.hooked == frozenset({"sides", "seq", "head"})
+    assert caps.hooked == frozenset({"norm", "sides", "seq", "head"})
     assert caps.hooked_rows == {"head": 1}
     assert "hooked_rows" not in caps.failures
 

@@ -507,10 +507,11 @@ def test_class_dim_1_matches_class_last(fisher):
 
 
 def test_kfac_empirical_requires():
-    want = core.Requirements(hooks=(nn.Linear, nn.Conv2d), needs_targets=True, late_scale=False)
+    hooks = (nn.Linear, nn.Conv1d, nn.Conv2d)
+    want = core.Requirements(hooks=hooks, needs_targets=True, late_scale=False)
 
     assert KFAC(fisher="empirical").requires == want
-    assert KFAC().requires == core.Requirements(hooks=(nn.Linear, nn.Conv2d))
+    assert KFAC().requires == core.Requirements(hooks=hooks)
     assert KFAC().requires.weights
 
 
@@ -1726,6 +1727,95 @@ def test_conv_a_uses_the_layers_own_padding(mode):
 
     torch.testing.assert_close(got, a_of(padded), rtol=1e-12, atol=1e-12)
     assert not torch.allclose(got, a_of(zeros))
+
+
+def _conv1d_net(conv: nn.Module) -> nn.Module:
+    return nn.Sequential(conv, nn.Tanh(), nn.Flatten(), nn.Linear(3 * 4, 3)).double().eval()
+
+
+def test_conv1d_kfac_empirical_matches_explicit_kron():
+    """A Conv1d's A averages its input patches over the output's length, and G sums the
+    score's gradients at its output over it (KFAC-expand)."""
+
+    torch.manual_seed(0)
+    n = 5
+    conv = nn.Conv1d(2, 3, 3, stride=2, padding=1)
+    model = _conv1d_net(conv)
+    x, y = torch.randn(n, 2, 7, dtype=torch.float64), torch.randint(0, 3, (n,))
+    ctx, params = _ctx_of(model, x, y)
+    method = KFAC(fisher="empirical")
+    op = method.finalize(fold(method, params, ctx, [Batch(x[:3], y[:3]), Batch(x[3:], y[3:])]))
+
+    z = conv(x)
+    (d,) = torch.autograd.grad(lk.Categorical().log_prob(model[1:](z), y).sum(), z)
+    patches = F.unfold(F.pad(x, (1, 1)).unsqueeze(2), (1, 3), stride=(1, 2))
+    t = patches.shape[-1]
+    xt = torch.cat([patches, torch.ones(n, 1, t, dtype=x.dtype)], dim=1)
+    a = torch.einsum("nit,njt->ij", xt, xt) / (n * t)
+    g = torch.einsum("not,npt->op", d, d) / n
+
+    full = torch.kron(g, a)  # order (out, in * k + 1)
+    o, i = g.shape[0], a.shape[0] - 1
+    aug = torch.arange(o * (i + 1)).reshape(o, i + 1)
+    order = torch.cat([aug[:, :i].reshape(-1), aug[:, i]])  # weight row-major, then bias
+
+    assert t == 4 and ctx.caps.hooked_positions["0"] == t
+    torch.testing.assert_close(
+        _dense_of(op.blocks["0"], o * (i + 1)), full[order][:, order], rtol=1e-10, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("fisher", ["exact", "empirical"])
+def test_conv1d_kfac_equals_a_conv2d_of_height_one(fisher):
+    """A Conv1d on `[N, C, L]` gets the factors of the same Conv2d with a `1 x k` kernel on
+    `[N, C, 1, L]`."""
+
+    torch.manual_seed(0)
+    one = nn.Conv1d(2, 3, 3, stride=2, padding=1)
+    two = nn.Conv2d(2, 3, (1, 3), stride=(1, 2), padding=(0, 1))
+    m1 = _conv1d_net(one)
+    m2 = _conv1d_net(two)
+
+    with torch.no_grad():
+        two.weight.copy_(one.weight.unsqueeze(2))
+        two.bias.copy_(one.bias)
+        m2[3].load_state_dict(m1[3].state_dict())
+
+    x, y = torch.randn(6, 2, 7, dtype=torch.float64), torch.randint(0, 3, (6,))
+    method = KFAC(fisher=fisher)
+    ctx1, p1 = _ctx_of(m1, x, y)
+    ctx2, p2 = _ctx_of(m2, x.unsqueeze(2), y)
+    s1 = fold(method, p1, ctx1, [Batch(x[:3], y[:3]), Batch(x[3:], y[3:])])
+    s2 = fold(method, p2, ctx2, [Batch(x[:3, :, None], y[:3]), Batch(x[3:, :, None], y[3:])])
+
+    for b in ("0", "3"):
+        torch.testing.assert_close(s1.a[b], s2.a[b], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(s1.g[b], s2.g[b], rtol=1e-12, atol=1e-12)
+
+
+def test_kfac_refuses_norm_layers_and_default_skips_them():
+    """Norm layers are hooked (for DiagGGN), but have no Kronecker factors."""
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(3, 4), nn.LayerNorm(4), nn.Tanh(), nn.Linear(4, 3))
+    model = model.double().eval()
+    x, y = torch.randn(6, 3, dtype=torch.float64), torch.randint(0, 3, (6,))
+    ctx, params = _ctx_of(model, x, y)
+    lik = lk.Categorical()
+
+    assert "1" in ctx.caps.hooked
+    assert KFAC.supports(lik, ctx.caps, ["0.weight", "0.bias"])
+    assert not KFAC.supports(lik, ctx.caps, ["1.weight", "1.bias"])
+
+    with pytest.raises(lk.CapabilityError, match=r"KFAC has no Kronecker factors for .*'1'"):
+        KFAC().init(params, ctx)
+
+    # Without vjp, the dense GGN is out, and KFAC is the default where it fits.
+    caps = lk.replace(ctx.caps, vjp=False)
+    got = lk.curvature.default(params, caps, likelihood=lik).by_block(["0", "1", "3"])
+
+    assert got["0"] == got["3"] == KFAC()
+    assert not isinstance(got["1"], KFAC)
 
 
 # --- form and input_positions -----------------------------------------------------------
