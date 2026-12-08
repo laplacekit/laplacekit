@@ -2055,7 +2055,7 @@ requires-dist = [{ name = "laplacekit", editable = "." }]
 
 [[package]]
 name = "laplacekit-marglik"
-version = "1.1.0"
+version = "1.1.1"
 source = { editable = "plugins/marglik" }
 dependencies = [
     { name = "laplacekit" },
