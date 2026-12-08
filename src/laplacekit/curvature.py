@@ -24,7 +24,7 @@ from types import EllipsisType
 from typing import Any, Generic, Literal, Self, cast
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from torch.func import grad, jacrev, jvp, vjp, vmap
 from typing_extensions import TypeAliasType, TypeVar
 
@@ -925,22 +925,17 @@ def _restricted(
 def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
     """Whether the probe says hessiankit can take `block` as it is.
 
-    An `nn.Linear` (input `[N, ..., D]`) or `nn.Conv2d` (input `[N, C, H, W]`) called once
-    per forward, on one row per example, whose weight (and maybe bias) are the subset's
-    names for the block, none tied, all reaching the outputs. A field the probe left
-    empty (capabilities saved by laplacekit 1.4) rules the block out.
+    A layer of a type hessiankit has a rule for (subclasses aside), on an input of the
+    shape the rule takes (the probe recorded its positions), called once per forward, on
+    one row per example, whose weight (and maybe bias) are the subset's names for the
+    block, none tied, all reaching the outputs. A field the probe left empty (capabilities
+    saved by laplacekit 1.4) rules the block out.
     """
 
-    kind = caps.hooked_types.get(block)
-    ndim = caps.hooked_ndim.get(block)
-
-    if kind not in (nn.Linear, nn.Conv2d) or ndim is None:
+    if caps.hooked_types.get(block) not in _hessiankit.RULES or block not in caps.hooked_positions:
         return False
 
     if not _hessiankit.counted(block, caps) or _hessiankit.layer_refusal(block, caps, rows=False):
-        return False
-
-    if (kind is nn.Linear and ndim < 2) or (kind is nn.Conv2d and ndim != 4):
         return False
 
     own = {f"{block}.weight", f"{block}.bias"}
@@ -1233,14 +1228,14 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
 
     `fisher` picks $H_n$ (see `Fisher`):
 
-    - `"exact"`: the closed form. On an `nn.Linear` or `nn.Conv2d` block, hessiankit
-      computes it from the layer's inputs and output gradients: about $E$ backward passes
+    - `"exact"`: the closed form. On a hooked layer (see below), hessiankit computes it
+      from the layer's inputs and output gradients: about $E$ backward passes
       of the whole batch, one per output entry, as for `KFAC()`. Every other block takes
       $E$ VJPs per example (needs vjp and vmap), which form the per-example gradients: a
       batch of $N$ examples costs about $N E$ backward passes of one example. That is far
       slower on a large network.
     - `"mc"`: the Monte Carlo Fisher, from $S$ draws $\tilde{y}_{ns} \sim p(y \mid f_n)$.
-      On an `nn.Linear` or `nn.Conv2d` block, hessiankit squares the per-example score
+      On a hooked layer, hessiankit squares the per-example score
       gradients $g_{ns} = \nabla_\theta \log p(\tilde{y}_{ns} \mid f_n)$ and the batch
       adds $\sum_n w_n \frac{1}{S} \sum_s g_{ns}^{\odot 2}$, at one backward pass of the
       whole batch per draw. Every other block takes one plain backward of
@@ -1254,13 +1249,15 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
     instead of the Fisher, which can be indefinite (a heteroscedastic Gaussian).
 
     The probe decides before any data which blocks go to hessiankit
-    (`Capabilities.hooked_types` and the other `hooked_*` fields): a Linear or Conv2d called
-    once per forward, on one row per example, with its weight in the subset and no tied or
-    unreached tensor. Except with `"mc"`, both paths give the same numbers. When some fitted
-    layer never ran on the probe's examples and the outputs didn't depend on it there, the
-    model routes examples (experts), and every block takes the autograd path. A weight also
-    used outside its layer's call is caught only during the fit, and raises
-    `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be example $n$
+    (`Capabilities.hooked_types` and the other `hooked_*` fields): an `nn.Linear`,
+    `nn.Conv1d`, `nn.Conv2d`, `nn.LayerNorm`, `nn.RMSNorm` or `nn.GroupNorm`, or an
+    `nn.BatchNorm1d`, `2d` or `3d` in eval mode, called once per forward on one row per
+    example, with its weight in the subset and no tied or unreached tensor. Subclasses of
+    these take the autograd path. Except with `"mc"`, both paths give the same numbers.
+    When some fitted layer never ran on the probe's examples and the outputs didn't depend
+    on it there, the model routes examples (experts), and every block takes the autograd
+    path. A weight also used outside its layer's call is caught only during the fit, and
+    raises `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be example $n$
     of the output, and nothing checks it. A model that reorders the examples between such a
     layer and the output, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal
     without weights. With `Batch.weights`, each row gets the weight of the example at its
@@ -1894,11 +1891,11 @@ def default(
     them needs vjp or vmap. Off hessiankit's layers, the sampled diagonal squares one
     batch-summed gradient per draw, so a single draw is very noisy; it takes 32.
 
-    KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor, a
-    parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
-    than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
-    for a likelihood that can mask, a layer whose positions are neither the output's nor
-    one), or the batches carry per-example weights and the layer sees several rows per
+    KFAC is skipped when `KFAC.supports` refuses the block (a norm layer, the likelihood, a
+    tied tensor, a parameter the outputs don't depend on, from `caps.connected`, a layer
+    that runs more than once per forward or doesn't see a fixed number of rows per example
+    on dim 0, or, for a likelihood that can mask, a layer whose positions are neither the
+    output's nor one), or the batches carry per-example weights and the layer sees several rows per
     example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is skipped
     on every block when a fitted layer never ran on the probe's examples
     (`caps.module_order`) and the outputs didn't depend on it there (`caps.connected`): such

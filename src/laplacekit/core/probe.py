@@ -5,7 +5,7 @@ import math
 import warnings
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 import torch
 from torch import Tensor, nn
@@ -229,26 +229,84 @@ def _first_input(args: tuple[object, ...], kwargs: Mapping[str, object]) -> Tens
     return None
 
 
-def _layer_positions(m: nn.Linear | nn.Conv2d, x: Tensor, out: object) -> int | None:
-    """Positions per example: a Linear's middle input dims, a Conv2d's output height x width."""
+_BATCH_NORMS: Final = nn.BatchNorm1d | nn.BatchNorm2d | nn.BatchNorm3d
+
+# The layer types the probe hooks: those hessiankit has a rule for (a test checks).
+_HOOKED: Final = (
+    nn.Linear,
+    nn.Conv1d,
+    nn.Conv2d,
+    nn.LayerNorm,
+    nn.RMSNorm,
+    nn.GroupNorm,
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+)
+
+
+def _hookable(m: nn.Module) -> bool:
+    """Whether the probe hooks `m`.
+
+    A Linear or Conv2d, subclasses included. Of the other `_HOOKED` types, only the exact
+    type: a subclass may reshape its input before the layer's own forward (a LayerNorm
+    over the channels of `[N, C, H, W]`), and outside `torch.nn` it couldn't be saved. A
+    BatchNorm only in eval mode with running statistics: otherwise it normalizes with the
+    batch's statistics, which couple the examples.
+    """
+
+    if isinstance(m, nn.Linear | nn.Conv2d):
+        return True
+
+    if type(m) not in _HOOKED:
+        return False
+
+    if isinstance(m, _BATCH_NORMS):
+        return not m.training and m.running_mean is not None
+
+    return True
+
+
+def _layer_positions(m: nn.Module, x: Tensor, out: object) -> int | None:
+    """Positions per example, as the hook backend counts them; None for an input it can't take.
+
+    A Linear on `[N, ..., D]`, a LayerNorm or RMSNorm on `[N, ..., *normalized_shape]`:
+    the middle dims. A Conv1d on `[N, C, L]` and a Conv2d on `[N, C, H, W]`: the output's
+    length, or height times width. A GroupNorm or BatchNorm on `[N, C, ...]`: the dims
+    after the channels.
+    """
 
     if isinstance(m, nn.Linear):
-        return math.prod(x.shape[1:-1])
+        return math.prod(x.shape[1:-1]) if x.ndim >= 2 else None
 
-    if isinstance(out, Tensor) and out.ndim >= 3:
+    if isinstance(m, nn.LayerNorm | nn.RMSNorm):
+        k = len(m.normalized_shape)
+
+        return math.prod(x.shape[1:-k]) if x.ndim > k else None
+
+    if isinstance(m, nn.GroupNorm | _BATCH_NORMS):
+        return math.prod(x.shape[2:]) if x.ndim >= 2 else None
+
+    if not isinstance(out, Tensor):
+        return None
+
+    if isinstance(m, nn.Conv1d) and x.ndim == 3:
+        return out.shape[-1]
+
+    if isinstance(m, nn.Conv2d) and x.ndim == 4:
         return out.shape[-2] * out.shape[-1]
 
     return None
 
 
 def _module_order(module: nn.Module, run: Callable[[], object], found: _Forward) -> None:
-    """Forward order of parameterized modules, and what each Linear/Conv2d call saw.
+    """Forward order of parameterized modules, and what each hooked layer's call saw.
 
     The root module, when it owns parameters, comes first as `ROOT_BLOCK`: its own
     parameters may be used anywhere in its forward, so it is the last layer only when no
     other module has parameters. It is never in the fired types, since hook backends need a
-    module path. Each Linear/Conv2d call counts; its input dims and positions are those of
-    its first call.
+    module path. Each call of a hooked layer (`_hookable`) counts; its input dims and
+    positions are those of its first call.
     """
 
     order: list[str] = []
@@ -271,7 +329,7 @@ def _module_order(module: nn.Module, run: Callable[[], object], found: _Forward)
                 if name not in order:
                     order.append(name)
 
-                if not isinstance(m, nn.Linear | nn.Conv2d):
+                if not _hookable(m):
                     return
 
                 found.fired[name] = type(m)
@@ -315,9 +373,9 @@ def probe(
     through the likelihood's `log_prob` when the batch has targets, else through the sum
     of the outputs. The double VJP must also agree with the plain one, which catches a
     backward that silently returns zeros when differentiated. The order pass runs once
-    under `no_grad`. When a layer sees several rows per example there, or a Linear sees 3
-    or more dims, one more forward under `no_grad` on the first example checks that its
-    rows scale with the examples. A plain MLP or CNN skips it.
+    under `no_grad`. When a layer sees several rows per example there, or a Linear,
+    LayerNorm or RMSNorm sees 3 or more dims, one more forward under `no_grad` on the first
+    example checks that its rows scale with the examples. A plain MLP or CNN skips it.
 
     With a module, a connectivity pass records which parameters the outputs depend on
     (`connected`). It runs one forward with gradients on detached views of every module
@@ -366,10 +424,9 @@ def probe(
 
     Returns:
         The `Capabilities`: which transforms work, with the failure messages of those that
-        don't, the module order, the hooked Linear and Conv2d types with their call
-        counts, input dims, positions and rows per example, the event size, the output
-        positions, the tied names, the probed and selected names, and the connected and
-        informed names.
+        don't, the module order, the hooked layer types with their call counts, input
+        dims, positions and rows per example, the event size, the output positions, the
+        tied names, the probed and selected names, and the connected and informed names.
 
     Raises:
         StructureError: The likelihood is a mapping and the outputs or targets are not
@@ -542,16 +599,19 @@ def _rows(inputs: Mapping[str, int], f: PyTree) -> dict[str, int]:
 def _unsure_rows(found: _Forward) -> set[str]:
     """Layers whose rows per example may not scale with the examples.
 
-    A layer with several rows per example, and a Linear on 3 or more dims: on the probe's
-    two examples, a dim 0 fixed at 2 (`[2, N, D]`, both sides of a pair stacked on a new
-    dim) looks like one row per example. A Linear on `[N, D]` and a Conv2d on
-    `[N, C, H, W]` are taken as they are.
+    A layer with several rows per example, and a Linear, LayerNorm or RMSNorm on 3 or more
+    dims: on the probe's two examples, a dim 0 fixed at 2 (`[2, N, D]`, both sides of a pair
+    stacked on a new dim) looks like one row per example. The same layers on `[N, D]`, and
+    the layers that take channels on dim 1 (convolutions, GroupNorm, BatchNorm), are taken
+    as they are.
     """
+
+    trailing = nn.Linear | nn.LayerNorm | nn.RMSNorm
 
     return {
         name
         for name, k in found.rows.items()
-        if k > 1 or (issubclass(found.fired[name], nn.Linear) and found.ndim.get(name, 0) >= 3)
+        if k > 1 or (issubclass(found.fired[name], trailing) and found.ndim.get(name, 0) >= 3)
     }
 
 

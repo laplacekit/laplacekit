@@ -508,7 +508,7 @@ plt.show()
 # 1. If $E > 4096$, the exact methods are too expensive, since they cost one pass per output entry or a dense $E \times E$ output Hessian per example.
 #    Every block gets a sampled method: KFAC with a Monte Carlo Fisher, `KFAC(fisher="mc")`, where KFAC applies, else the dense Monte Carlo Fisher, `DenseGGN(fisher="mc")`, for a block of at most 4096 parameters, else the sampled Fisher diagonal with 32 draws, `DiagGGN(fisher="mc", mc_samples=32)`.
 #    None of them needs `vjp` or `vmap`. The dense one never forms the output Hessian; it takes per-example gradients at sampled targets.
-#    On a Linear or Conv2d layer, the diagonal squares each example's gradient at its drawn target. Elsewhere it squares one batch-summed gradient per draw, so a single draw is very noisy, and we average 32 of them.
+#    On a layer hessiankit has a rule for (Linear, Conv1d, Conv2d and the norm layers), the diagonal squares each example's gradient at its drawn target. Elsewhere it squares one batch-summed gradient per draw, so a single draw is very noisy, and we average 32 of them.
 # 2. If the model supports `vjp` and `vmap`, a block of at most 4096 parameters gets the dense GGN.
 # 3. Otherwise, the block gets KFAC where KFAC applies.
 # 4. Otherwise, it gets the exact diagonal, again if the model supports `vjp` and `vmap`.

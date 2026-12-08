@@ -97,6 +97,27 @@ def test_round_trip_laplace_posterior(approx) -> None:
     _assert_same_predictions(loaded, post)
 
 
+class _LayerNorm2d(nn.LayerNorm):
+    """A LayerNorm over the channels of `[N, C, H, W]`, as torchvision's ConvNeXt has."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+def test_round_trip_with_a_norm_layer_subclassed_outside_torch() -> None:
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Conv2d(2, 4, 3), _LayerNorm2d(4), nn.Flatten(), nn.Linear(16, 3))
+    model = model.eval()
+    x, y = torch.randn(8, 2, 4, 4), torch.randint(0, 3, (8,))
+    post = lk.laplace(model, [(x, y)], lk.Categorical(), hyper_tuner=None)
+
+    loaded = _round_trip(post, model)
+
+    assert "1" not in post.caps.hooked
+    assert repr(loaded) == repr(post)
+    assert torch.equal(lk.predict_outputs(loaded, x).mean, lk.predict_outputs(post, x).mean)
+
+
 def test_round_trip_kfac_keeps_factors_and_low_rank_is_joint() -> None:
     model = _mlp()
     kfac = _fit(model, _data(12, 0), lk.KFAC())
