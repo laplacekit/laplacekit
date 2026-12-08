@@ -66,7 +66,7 @@ __all__ = [
 
 MAX_CONTEXT_JACOBIAN_ENTRIES = 2**28
 """The most entries $n_C E P$ of the Jacobian at the context points: $2^{28}$, which is 2 GiB in
-float64, the dtype the Jacobian is built in."""
+float64, the dtype the Jacobian is built in (1 GiB in float32 on a device without float64)."""
 
 
 @pytree
