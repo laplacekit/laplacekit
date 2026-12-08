@@ -954,16 +954,25 @@ def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
 
 
 def _routes(layout: core.Layout, caps: Capabilities) -> bool:
-    """Whether a block's module never ran on the probe's examples.
+    """Whether a block's module never ran on the probe's examples and didn't reach the outputs.
 
     That is a sign that the model sends examples to different layers (routed experts).
     Then a layer that ran on every probe example may still see only some examples of a
-    later batch, which hessiankit refuses, so no block goes to it.
+    later batch, which hessiankit refuses, so no block goes to it. A module whose weights
+    the model uses without calling it (Mamba's `conv1d`) reaches the outputs, so it is no
+    such sign.
     """
 
     order = set(caps.module_order)
+    connected = caps.connected
 
-    return bool(order) and any(b != core.ROOT_BLOCK and b not in order for b in layout.blocks)
+    if not order or connected is None:
+        return False
+
+    return any(
+        b != core.ROOT_BLOCK and b not in order and not set(names) & connected
+        for b, names in layout.blocks.items()
+    )
 
 
 def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
@@ -1248,17 +1257,18 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
     (`Capabilities.hooked_types` and the other `hooked_*` fields): a Linear or Conv2d called
     once per forward, on one row per example, with its weight in the subset and no tied or
     unreached tensor. Except with `"mc"`, both paths give the same numbers. When some fitted
-    layer never ran on the probe's examples, the model routes examples (experts), and every
-    block takes the autograd path. A weight also used outside its layer's call is caught
-    only during the fit, and raises `CapabilityError`. hessiankit takes row $n$ of a hooked
-    layer's input to be example $n$ of the output, and nothing checks it. A model that
-    reorders the examples before such a layer, as in `lin(x.flip(0)).flip(0)`, still gets
-    the right diagonal without weights. With `Batch.weights`, each row gets the weight of
-    the example at its index, the wrong one. Put the model in eval mode first: hessiankit
-    warns about a module in training mode, with a `UserWarning`
-    (`hessiankit.HessiankitWarning`). To silence it, use `warnings.filterwarnings("ignore",
-    message="the model is in training mode")`, or `warnings.simplefilter("ignore",
-    hessiankit.HessiankitWarning)` after `import hessiankit`.
+    layer never ran on the probe's examples and the outputs didn't depend on it there, the
+    model routes examples (experts), and every block takes the autograd path. A weight also
+    used outside its layer's call is caught only during the fit, and raises
+    `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be example $n$
+    of the output, and nothing checks it. A model that reorders the examples before such a
+    layer, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal without weights.
+    With `Batch.weights`, each row gets the weight of the example at its index, the wrong
+    one. Put the model in eval mode first: hessiankit warns about a module in training mode,
+    with a `UserWarning` (`hessiankit.HessiankitWarning`). To silence it, use
+    `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
+    `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after `import
+    hessiankit`.
 
     Args:
         fisher: Which Fisher, `"exact"`, `"mc"` or `"empirical"`.
@@ -1884,21 +1894,22 @@ def default(
     them needs vjp or vmap. Off hessiankit's layers, the sampled diagonal squares one
     batch-summed gradient per draw, so a single draw is very noisy; it takes 32.
 
-    KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
-    a parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
+    KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor, a
+    parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
     than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
     for a likelihood that can mask, a layer whose positions are neither the output's nor
     one), or the batches carry per-example weights and the layer sees several rows per
     example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is skipped
-    on every block when a fitted layer never ran on the probe's examples (`caps.module_order`):
-    such a model routes examples to some layers only (experts), and a layer that saw every
-    probe example may see only some of a later batch. It is also
-    skipped when the probe didn't count the layer's calls (`caps.hooked_calls`, empty in a
-    1.4 file), and, with a likelihood that can mask, when it didn't record the positions
-    (`caps.hooked_positions`, `caps.output_positions`). It is skipped on every block once
-    the probe recorded index selections (`caps.selected`), since `check` then refuses hook
-    methods for the whole fit. KFAC also needs the layer's weight in the block, so a
-    bias-only block goes to the next method.
+    on every block when a fitted layer never ran on the probe's examples
+    (`caps.module_order`) and the outputs didn't depend on it there (`caps.connected`): such
+    a model routes examples to some layers only (experts), and a layer that saw every probe
+    example may see only some of a later batch. It is also skipped when the probe didn't
+    count the layer's calls (`caps.hooked_calls`, empty in a 1.4 file), and, with a
+    likelihood that can mask, when it didn't record the positions (`caps.hooked_positions`,
+    `caps.output_positions`). It is skipped on every block once the probe recorded index
+    selections (`caps.selected`), since `check` then refuses hook methods for the whole fit.
+    KFAC also needs the layer's weight in the block, so a bias-only block goes to the next
+    method.
 
     A likelihood without a closed-form output Hessian gets the GGN methods with
     `fisher="mc"`. One with neither an output Hessian nor sampling (`from_log_prob`) gets
