@@ -351,6 +351,12 @@ class KFAC:
     still counts, with zero curvature, as in the other methods: $A$ and $G$ average over
     the kept examples of weight $W'$, and the block is $\frac{W'}{W} \, G \otimes A$.
 
+    hessiankit takes row $n$ of a layer's input to be example $n$ of the output and, for
+    a layer with as many positions as the output, its position $t$ to be the output's
+    position $t$. Nothing checks either. A model that reorders the examples or positions
+    before a layer, as in `lin(x.flip(0)).flip(0)` or `lin(x).flip(1)`, gets the right
+    factors without weights or a mask, and wrong ones with them.
+
     The empirical Fisher needs targets and can't apply a late $\sigma$, so it takes
     a fixed $\sigma$ such as `Gaussian(sigma=0.1)`, but not `Gaussian()`, which learns it.
     On sequence outputs `[N, T, C]` it sums the per-position $d d^\top$ (KFAC-expand), so
