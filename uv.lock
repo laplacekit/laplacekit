@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "laplacekit-gp"
-version = "1.2.0"
+version = "1.3.0"
 source = { editable = "plugins/gp" }
 dependencies = [
     { name = "laplacekit" },
