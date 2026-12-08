@@ -2715,6 +2715,47 @@ def test_hooked_diag_sends_a_norm_subclass_to_autograd(hk_blocks):
     _assert_same_diag(got, want)
 
 
+class _Tokens(nn.Module):
+    """Token ids `[N, T]` through an embedding, a per-token Linear, then a mean over tokens."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.emb = nn.Embedding(7, 4)
+        self.lin = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(torch.tanh(self.emb(x))).mean(1)
+
+
+def test_hooked_diag_sends_an_embedding_to_autograd(hk_blocks):
+    """hessiankit has a rule for `nn.Embedding`, but it takes token ids, which the hooked
+    diagonal's reduction doesn't: the embedding takes the autograd path, and KFAC skips it."""
+
+    torch.manual_seed(0)
+    model = _Tokens().double().eval()
+    lik, x, y = Categorical(), torch.randint(0, 7, (12, 5)), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    assert ctx.caps.hooked == {"lin"}
+
+    got = DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs))
+    want = _autograd({}).finalize(fold(_autograd({}), params, ctx, bs))
+
+    assert set(hk_blocks) == {("lin",)}
+    _assert_same_diag(got, want)
+
+    caps = lk.replace(ctx.caps, vjp=False)
+    picked = lk.curvature.default(params, caps, likelihood=lik).by_block(["emb", "lin"])
+
+    assert picked["lin"] == lk.KFAC()
+    assert not isinstance(picked["emb"], lk.KFAC)
+
+    with pytest.raises(lk.CapabilityError):
+        lk.KFAC().init(params, ctx)
+
+
 def test_hooked_diag_skips_tied_and_partial_blocks():
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 3))
