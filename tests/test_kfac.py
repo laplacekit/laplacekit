@@ -1459,6 +1459,26 @@ def test_rows_per_example_refuse_reduce_and_masks_at_init():
     assert KFAC.supports(lk.Categorical(), ctx.caps, params)
 
 
+def test_rows_per_example_refuse_support_positions():
+    """`input_positions="support"` keeps the positions each example's gradient reaches, so
+    it needs to know which rows belong to which example; init refuses a layer with two,
+    before any data, and so does the fit."""
+
+    _, ctx, params, x, y = _pairs(stacked=True)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example.*support"):
+        KFAC(input_positions="support").init(params, ctx)
+
+    stat = KFAC().init(params, ctx)
+
+    with pytest.raises(lk.CapabilityError, match=r"'net.0' sees 2 rows per example"):
+        KFAC(input_positions="support").update(stat, params, Batch(x, y), _gen(0), ctx)
+
+    # One row per example: "support" fits.
+    _, ctx, params, x, y = _pairs(stacked=False)
+    fold(KFAC(input_positions="support"), params, ctx, [Batch(x, y)])
+
+
 class _Shared(nn.Module):
     """One encoder on both halves of the input, summed: `enc` runs twice per forward."""
 

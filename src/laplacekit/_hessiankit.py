@@ -138,7 +138,8 @@ def run(
         CapabilityError: hessiankit can't handle a layer: it has no rule, runs other than
             once, isn't reached by the outputs, or its parameter is used outside its call;
             or a layer sees another number of rows per example than the probe found (none
-            recorded counts as one), or several with weights, a mask or `"reduce"`.
+            recorded counts as one), or several with weights, a mask, `"reduce"` or
+            `"support"`.
         StructureError: The factors, weights or mask don't fit the outputs or the layers.
     """
 
@@ -167,12 +168,15 @@ def run(
     if kfac == "expand" and not diagonal:
         stacked = {b: k for b in blocks if (k := ctx.caps.hooked_rows.get(b, 1)) != 1}
 
-    if stacked and (batch.weights is not None or output_mask is not None):
+    if stacked and (
+        batch.weights is not None or output_mask is not None or a_positions == "support"
+    ):
         b, k = next(iter(stacked.items()))
 
         raise CapabilityError(
-            f"{what}: layer {b!r} sees {k} rows per example, and per-example weights or "
-            "masks need to know which rows belong to which example; fit without them"
+            f"{what}: layer {b!r} sees {k} rows per example, and per-example weights, "
+            'masks and input_positions="support" need to know which rows belong to which '
+            "example; fit without them"
         )
 
     first = next(iter(own.values()))
