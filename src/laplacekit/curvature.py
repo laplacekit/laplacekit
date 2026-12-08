@@ -952,10 +952,26 @@ def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
     return all(n in connected and n not in caps.tied for n in names)
 
 
+def _routes(layout: core.Layout, caps: Capabilities) -> bool:
+    """Whether a block's module never ran on the probe's examples.
+
+    That is a sign that the model sends examples to different layers (routed experts).
+    Then a layer that ran on every probe example may still see only some examples of a
+    later batch, which hessiankit refuses, so no block goes to it.
+    """
+
+    order = set(caps.module_order)
+
+    return bool(order) and any(b != core.ROOT_BLOCK and b not in order for b in layout.blocks)
+
+
 def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
     """The blocks `DiagGGN` hands to hessiankit, decided from the probe before any data."""
 
     if ctx.model.module is None or ctx.caps.connected is None:
+        return ()
+
+    if _routes(ctx.layout, ctx.caps):
         return ()
 
     return tuple(b for b, names in ctx.layout.blocks.items() if _hookable(b, names, ctx.caps))
@@ -1203,13 +1219,15 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
 
     With `"exact"`, `"empirical"` and `observed=True`, the probe decides before any data
     which blocks go to hessiankit (`Capabilities.hooked_types` and the other `hooked_*`
-    fields): a Linear or Conv2d called once per forward, on one row per example, with
-    its weight in the subset and no tied or unreached tensor. Both paths give the same
-    numbers. A weight also used outside its layer's call is caught only during the fit,
-    and raises `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be
-    example $n$ of the output, and nothing checks it. A model that reorders the examples
-    before such a layer, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal
-    without weights. With `Batch.weights`, each row gets the weight of the example at its
+    fields): a Linear or Conv2d called once per forward, on one row per example, with its
+    weight in the subset and no tied or unreached tensor. Both paths give the same numbers.
+    When some fitted layer never ran on the probe's examples, the model routes examples
+    (experts), and every block takes the autograd path. A weight also used outside its
+    layer's call is caught only during the fit, and raises `CapabilityError`. hessiankit
+    takes row $n$ of a hooked layer's input to be example $n$ of the output, and nothing
+    checks it. A model that reorders the examples before such a layer, as in
+    `lin(x.flip(0)).flip(0)`, still gets the right diagonal without weights. With
+    `Batch.weights`, each row gets the weight of the example at its
     index, the wrong one. Put the model in eval mode first: hessiankit warns
     about a module in training mode, with a `UserWarning`
     (`hessiankit.HessiankitWarning`). To silence it, use
@@ -1779,11 +1797,13 @@ def _choose(
     # output's; without them (a 1.4 file) KFAC would only find out at the first batch.
     # So do a layer's calls and rows: KFAC checks them where the probe counted them.
     # Weights need one row per example, as masks do; KFAC refuses them at the first batch.
+    # A model that routes examples to some layers only gets no hooks (see `_routes`).
     masked = likelihood is not None and _can_mask(likelihood)
     positions = caps.output_positions is not None and block in caps.hooked_positions
     rows = not weighted or _hessiankit.layer_refusal(block, caps, rows=False) is None
     kfac = (
         rows
+        and not _routes(layout, caps)
         and not caps.selected
         and (positions or not masked)
         and _hessiankit.counted(block, caps)
@@ -1845,7 +1865,10 @@ def default(
     than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
     for a likelihood that can mask, a layer whose positions are neither the output's nor
     one), or the batches carry per-example weights and the layer sees several rows per
-    example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is also
+    example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is skipped
+    on every block when a fitted layer never ran on the probe's examples (`caps.module_order`):
+    such a model routes examples to some layers only (experts), and a layer that saw every
+    probe example may see only some of a later batch. It is also
     skipped when the probe didn't count the layer's calls (`caps.hooked_calls`, empty in a
     1.4 file), and, with a likelihood that can mask, when it didn't record the positions
     (`caps.hooked_positions`, `caps.output_positions`). It is skipped on every block once

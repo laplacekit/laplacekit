@@ -2778,6 +2778,49 @@ def test_hooked_diag_is_differentiable_by_hand():
         torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
 
 
+class _RoutedPair(nn.Module):
+    """Two experts: an example with a positive first input goes to `a`, the others to `b`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.a = nn.Linear(4, 3)
+        self.b = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        out = x.new_zeros(x.shape[0], 3)
+        to_a = x[:, 0] > 0
+
+        if to_a.any():
+            out = out.index_put((to_a.nonzero().squeeze(-1),), self.a(x[to_a]))
+
+        if (~to_a).any():
+            out = out.index_put(((~to_a).nonzero().squeeze(-1),), self.b(x[~to_a]))
+
+        return out
+
+
+def test_hooked_diag_hooks_nothing_when_a_fitted_layer_never_ran(hk_blocks):
+    """`b` never ran on the probe's examples: the model routes, so every block takes the
+    autograd path, with the same numbers."""
+
+    torch.manual_seed(0)
+    model = _RoutedPair().double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    x[:2, 0] = 1.0
+    ctx, params = _probed(model, Categorical(), x[:2], y[:2])
+    bs = _split(x, y)
+    opts = {"fisher": "empirical"}
+
+    assert "b" not in ctx.caps.module_order
+
+    got = DiagGGN(**opts).finalize(fold(DiagGGN(**opts), params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert not hk_blocks
+    _assert_same_diag(got, want)
+
+
 class _Scaled(nn.Module):
     """`s * lin(x)`: the Linear's diagonal depends on the scalar `s`."""
 

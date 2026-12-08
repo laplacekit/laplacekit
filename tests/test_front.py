@@ -1913,6 +1913,49 @@ class _Routed(nn.Module):
         return out
 
 
+class _RoutedWide(nn.Module):
+    """A wide trunk and two experts, too big for the dense GGN: an example with a positive
+    first input goes to `a`, the others to `b`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inp = nn.Linear(3, 2100)
+        self.a = nn.Linear(2100, 2)
+        self.b = nn.Linear(2100, 2)
+
+    def forward(self, x):
+        z = torch.tanh(self.inp(x))
+        out = torch.zeros(x.shape[0], 2)
+        to_a = x[:, 0] > 0
+
+        if to_a.any():
+            out = out.index_put((to_a.nonzero().squeeze(-1),), self.a(z[to_a]))
+
+        if (~to_a).any():
+            out = out.index_put(((~to_a).nonzero().squeeze(-1),), self.b(z[~to_a]))
+
+        return out
+
+
+def test_default_on_routed_experts_uses_no_hooks():
+    """The probe's examples all go to `a`, so `a` looks like a plain layer, but a later
+    batch sends only some examples there. `b` never ran on the probe, which marks the
+    routing: the default hooks nothing, and the fit runs to the end."""
+
+    torch.manual_seed(0)
+    model = _RoutedWide().eval()
+    x = torch.randn(64, 3)
+    x[:8, 0] = 1.0
+    y = torch.randint(0, 2, (64,))
+    data = [(x[i : i + 16], y[i : i + 16]) for i in range(0, 64, 16)]
+
+    with pytest.warns(UserWarning, match=r"routing"):
+        post = lk.laplace(model, data, likelihood=lk.Categorical(), subset=lk.subsets.all)
+
+    assert "KFAC" not in repr(post)
+    assert post.n_data == 64
+
+
 def test_routed_experts_warn_not_raise():
     """The probe's two examples go to `a` only, but the rest of the data reaches `b`."""
 
