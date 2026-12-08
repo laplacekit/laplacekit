@@ -48,6 +48,7 @@ from laplacekit.core import (
     stat_dtype,
     static,
     tree_map,
+    wide_dtype,
 )
 from laplacekit.function_space import cov_rows, rows_of
 from laplacekit_gp._gram import nonnegative
@@ -75,8 +76,6 @@ __all__ = [
 ]
 
 _Coords = Literal["predicted", "random"]
-
-_WORK = torch.float64
 
 
 def _check_budgets(m: int | None, event: int | None, n_params: int) -> None:
@@ -122,8 +121,8 @@ class VariationalGP(Generic[_L_co]):  # noqa: UP046
     $(L L^\top)^{-1}$. The mean is $f(x)$ at the mean parameters.
 
     `at` and `kl` read the prior on every call. Both are differentiable in `factor`, in
-    the prior's tensors and in the inducing inputs. They compute in float64 and return
-    results in the `stat_dtype` of the outputs.
+    the prior's tensors and in the inducing inputs. They compute in float64, or float32 on
+    a device without float64 (MPS), and return results in the `stat_dtype` of the outputs.
 
     Args:
         model: The model as a function of the parameters.
@@ -167,6 +166,12 @@ class VariationalGP(Generic[_L_co]):  # noqa: UP046
         """What the Jacobian rows need: vjp and vmap."""
 
         return Requirements(vjp=True, vmap=True)
+
+    @property
+    def _work(self) -> torch.dtype:
+        """The dtype `at` and `kl` compute in: float64, or float32 on MPS."""
+
+        return wide_dtype(next(iter(self.mean.values())).device)
 
     def check_versions(self) -> None:
         """Raise `RuntimeError` if a parameter in `versions` changed in place since the fit.
@@ -225,9 +230,9 @@ class VariationalGP(Generic[_L_co]):  # noqa: UP046
         return OutputGaussian(f, PerInputCov(cov, event))
 
     def _cov_block(self, inputs: Inputs, sz: Tensor, low: Tensor, chol: Tensor, e: int) -> Tensor:
-        """The `[n, E, E]` covariance blocks of a few inputs, in float64."""
+        """The `[n, E, E]` covariance blocks of a few inputs, in `_work`."""
 
-        jx = rows(self.model, self.mean, inputs, None, _WORK)  # [n E, P]
+        jx = rows(self.model, self.mean, inputs, None, self._work)  # [n E, P]
         sx = cov_rows(self.prior, self.mean, jx)
         n = jx.shape[0] // e
 
@@ -282,15 +287,16 @@ class VariationalGP(Generic[_L_co]):  # noqa: UP046
         return self._at(inputs, inducing), self._kl(inducing)
 
     def _inducing(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Σ₀ J_zᵀ (as rows), L, A = Lᵀ K_zz L and the Cholesky factor of I + A, in float64."""
+        """Σ₀ J_zᵀ (as rows), L, A = Lᵀ K_zz L and the Cholesky factor of I + A, in `_work`."""
 
-        jz = rows(self.model, self.mean, as_pytree(self.inducing), self.coords, _WORK)
+        work = self._work
+        jz = rows(self.model, self.mean, as_pytree(self.inducing), self.coords, work)
         sz = cov_rows(self.prior, self.mean, jz)
-        low = self.factor.to(_WORK).tril()
+        low = self.factor.to(work).tril()
 
         a = low.T @ (jz @ sz.T) @ low
         a = 0.5 * (a + a.T)
-        eye = torch.eye(a.shape[0], dtype=_WORK, device=a.device)
+        eye = torch.eye(a.shape[0], dtype=work, device=a.device)
 
         return sz, low, a, torch.linalg.cholesky(eye + a)
 

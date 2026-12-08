@@ -42,6 +42,7 @@ from laplacekit.core import (
     stat_dtype,
     static,
     tree_map,
+    wide_dtype,
 )
 from laplacekit_gp._gram import GramStat, ProjectedGram, check_event, gram_requirements
 from laplacekit_gp._jacobian import choose_via, outputs, refuse_mapping, rows
@@ -219,7 +220,8 @@ def fsp_basis(
 
     Lanczos runs on K_CC instead of Σ(C, C) = K_CC ⊗ I_E. Each eigenvalue of K_CC ⊗ I_E
     has multiplicity E, so the Krylov space of one start vector spans at most n_C
-    directions. Everything is computed in float64. Raises `StructureError` when `jac_c`
+    directions. Everything is computed in float64, or float32 when `jac_c` is on a device
+    without float64 (MPS). Raises `StructureError` when `jac_c`
     does not have n_C E rows, and `ValueError` when `rank` is below 1 or the start vector
     is zero.
     """
@@ -227,7 +229,8 @@ def fsp_basis(
     if rank < 1:
         raise ValueError(f"fsp_basis needs rank >= 1, got {rank}")
 
-    k_cc = prior.cov(inputs).to(torch.float64)
+    dtype = wide_dtype(jac_c.device)
+    k_cc = prior.cov(inputs).to(dtype)
     n_c = k_cc.shape[0]
 
     if jac_c.ndim != 2 or jac_c.shape[0] != n_c * events:
@@ -236,7 +239,7 @@ def fsp_basis(
             f"shape {tuple(jac_c.shape)}"
         )
 
-    jac = jac_c.to(torch.float64)
+    jac = jac_c.to(dtype)
     n_params = jac.shape[1]
     v0 = jac.sum(1).reshape(n_c, events).sum(1)
 
@@ -814,7 +817,7 @@ class _FSP:
         n_c, event = f.shape[0], math.prod(f.shape[1:])
         _check_budget(n_c, event, sum(v.numel() for v in params.values()))
 
-        jac_c = rows(ctx.model, params, inputs, None, torch.float64)
+        jac_c = rows(ctx.model, params, inputs, None, wide_dtype(f.device))
         fb = fsp_basis(jac_c, self.prior, inputs, event, self.rank)
 
         dtype = stat_dtype(next(iter(params.values())).dtype)
@@ -876,7 +879,7 @@ def fsp_laplace(
 
     gives $U_M$ and $D_M^2$. The SVD drops singular values at most $\epsilon$ times the
     larger side of that matrix times the largest singular value. All of this runs in
-    float64, and $\epsilon$ is its machine epsilon.
+    float64 (float32 on MPS), and $\epsilon$ is that dtype's machine epsilon.
 
     Predict with `Linearized`, the default of `lk.predict(post, x)`. `WeightSamples` also
     runs, but the covariance is large along the directions that the context points barely
