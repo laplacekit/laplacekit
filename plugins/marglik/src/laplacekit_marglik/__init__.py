@@ -26,4 +26,4 @@ from laplacekit_marglik.training import Trained, train
 __all__ = ["Trained", "train"]
 
 
-plugin = lk.Plugin(supports=">=1.0,<2")
+plugin = lk.Plugin(supports=">=1.4,<2")
