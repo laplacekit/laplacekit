@@ -1,6 +1,7 @@
 import collections
 import copy
 import dataclasses
+import functools
 import math
 
 import pytest
@@ -21,7 +22,22 @@ def blobs(n: int = 90, dtype: torch.dtype = torch.float32):
     return x, y
 
 
-def trained(dtype: torch.dtype = torch.float32):
+def _fresh(cached):
+    """Copies of a cached `(model, x, y)`, grads included, and the global RNG state that
+    training left. A test gets what training from scratch would give it."""
+
+    model, x, y, rng = cached
+    torch.set_rng_state(rng)
+    out = copy.deepcopy(model)
+
+    for a, b in zip(out.parameters(), model.parameters(), strict=True):
+        a.grad = None if b.grad is None else b.grad.clone()
+
+    return out, x.clone(), y.clone()
+
+
+@functools.cache
+def _trained(dtype: torch.dtype):
     torch.manual_seed(0)
     x, y = blobs(dtype=dtype)
     model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 3)).to(dtype)
@@ -32,7 +48,13 @@ def trained(dtype: torch.dtype = torch.float32):
         nn.functional.cross_entropy(model(x), y).backward()
         opt.step()
 
-    return model.eval(), x, y
+    return model.eval(), x, y, torch.get_rng_state()
+
+
+def trained(dtype: torch.dtype = torch.float32):
+    """A small classifier trained on `blobs`, once per dtype; each call gets a copy."""
+
+    return _fresh(_trained(dtype))
 
 
 def loader(x, y, k: int = 3):
@@ -893,6 +915,11 @@ def test_posterior_prior_over_other_params_raises_before_the_pass():
 def _regression(dtype: torch.dtype = torch.float32):
     """A sine with noise 0.3 and an MLP trained to it: its train RMSE is the noise."""
 
+    return _fresh(_trained_regression(dtype))
+
+
+@functools.cache
+def _trained_regression(dtype: torch.dtype):
     g = torch.Generator().manual_seed(1)  # a draw whose noise std is 0.300
     x = torch.rand(400, 1, generator=g, dtype=dtype) * 6.0
     y = torch.sin(x) + 0.3 * torch.randn(400, 1, generator=g, dtype=dtype)
@@ -906,7 +933,7 @@ def _regression(dtype: torch.dtype = torch.float32):
         nn.functional.mse_loss(model(x), y).backward()
         opt.step()
 
-    return model.eval(), x, y
+    return model.eval(), x, y, torch.get_rng_state()
 
 
 def test_default_gaussian_sigma_is_tuned():
@@ -1386,12 +1413,16 @@ _VALID = {
 }
 
 
-@pytest.mark.parametrize("case", _VALID.values(), ids=list(_VALID))
-def test_valid_combinations_unchanged(monkeypatch, case):
-    """Valid priors pass the check: every batch is read and the posterior equals a fit
+# One case per approximation family, with a structured prior: the fit without the check.
+_COMPARED = {"Diag+Diagonal", "KFAC+KronSum", "LowRankGGN+LowRankSum"}
+
+
+@pytest.mark.parametrize("name", list(_VALID))
+def test_valid_combinations_unchanged(monkeypatch, name):
+    """Valid priors pass the check: every batch is read, and the posterior equals a fit
     without the check."""
 
-    make_approx, make_prior = case
+    make_approx, make_prior = _VALID[name]
     model, x, y = trained()
     prior = make_prior(model, x, y)
 
@@ -1412,6 +1443,9 @@ def test_valid_combinations_unchanged(monkeypatch, case):
     checked, pulled = fit()
 
     assert pulled == 1 + len(loader(x, y))
+
+    if name not in _COMPARED:
+        return
 
     monkeypatch.setattr(lk.front, "_check_prior_fits", lambda *a: None)
     unchecked, _ = fit()

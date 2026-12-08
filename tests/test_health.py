@@ -1,5 +1,4 @@
 import importlib.abc
-import subprocess
 import sys
 from importlib import metadata
 
@@ -275,22 +274,6 @@ def test_health_report_prints():
 def test_check_rejects_unknown_status():
     with pytest.raises(ValueError, match="status"):
         HealthCheck("a", "fine", "b")  # type: ignore[arg-type]
-
-
-def test_importing_laplacekit_imports_no_plugin():
-    code = (
-        "import sys\n"
-        "import laplacekit as lk\n"
-        "assert 'laplacekit_transformers' not in sys.modules\n"
-        "assert 'laplacekit_subnet' not in sys.modules\n"
-        "assert 'laplacekit_heteroscedastic' not in sys.modules\n"
-        "assert 'laplacekit_reward' not in sys.modules\n"
-        "assert 'laplacekit_gp' not in sys.modules\n"
-        "assert 'laplacekit_marglik' not in sys.modules\n"
-    )
-    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-
-    assert run.returncode == 0, run.stderr
 
 
 def test_health_probe_failure_is_error(monkeypatch):

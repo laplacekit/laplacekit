@@ -55,6 +55,26 @@ Monte Carlo Fisher, from targets drawn from the model (`mc_samples` draws). `"em
 the empirical Fisher, from the batch's own targets."""
 
 
+def _check_fisher(method: object, fisher: str, observed: bool = False) -> None:
+    name = type(method).__name__
+
+    if fisher not in ("exact", "mc", "empirical"):
+        raise ValueError(f'{name} takes fisher="exact", "mc" or "empirical", got {fisher!r}')
+
+    if observed and fisher != "exact":
+        raise ValueError(f'{name}: observed=True replaces the Fisher, so it needs fisher="exact"')
+
+
+def _check_mc(method: object, fisher: str, mc_samples: int | None) -> None:
+    name = type(method).__name__
+
+    if mc_samples is not None and fisher != "mc":
+        raise ValueError(f'{name}: mc_samples only applies to fisher="mc", got fisher={fisher!r}')
+
+    if mc_samples is not None and mc_samples < 1:
+        raise ValueError(f"{name} needs mc_samples >= 1, got {mc_samples}")
+
+
 @pytree
 class KronStat:
     r"""Per-block sums of the input factor `a` and gradient factor `g`, and the weights.
@@ -402,16 +422,8 @@ class KFAC:
     input_positions: Literal["all", "support"] = added_static(default="all")
 
     def __post_init__(self) -> None:
-        if self.fisher not in ("exact", "mc", "empirical"):
-            raise ValueError(f'KFAC takes fisher="exact", "mc" or "empirical", got {self.fisher!r}')
-
-        if self.mc_samples is not None and self.fisher != "mc":
-            raise ValueError(
-                f'KFAC: mc_samples only applies to fisher="mc", got fisher={self.fisher!r}'
-            )
-
-        if self.mc_samples is not None and self.mc_samples < 1:
-            raise ValueError(f"KFAC needs mc_samples >= 1, got {self.mc_samples}")
+        _check_fisher(self, self.fisher)
+        _check_mc(self, self.fisher, self.mc_samples)
 
         if isinstance(self.form, bool) or self.form not in _FORMS:
             raise ValueError(f'KFAC takes form="expand" or "reduce", got {self.form!r}')

@@ -38,7 +38,7 @@ import fnmatch
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Generic, Protocol, Self, cast, overload, runtime_checkable
+from typing import Any, ClassVar, Generic, Protocol, Self, cast, overload, runtime_checkable
 
 import torch
 from torch import Tensor
@@ -857,23 +857,36 @@ def _all_templated(rules: Mapping[BlockRule, object]) -> bool:
     return all(isinstance(m, HasTemplate) for m in rules.values())
 
 
-@pytree
-class _TemplatedPerBlock(PerBlockCurvature):
-    """A `PerBlockCurvature` whose members all have templates; `per_block` builds it."""
+class _Templated:
+    """The template of `per_block`'s result when every member has one.
 
-    __repr__ = PerBlockCurvature.__repr__
+    A subclass names its class without the template as `_plain`, and sets `__replace__`
+    and `__repr__` in its own body, so `@pytree` keeps them.
+    """
 
-    def __replace__(self, /, **changes: Any) -> PerBlockCurvature:
+    _plain: ClassVar[type[Any]]
+    rules: Mapping[BlockRule, Any]
+
+    def __replace__(self, /, **changes: Any) -> Any:
         """New rules keep the template only if every member has one."""
 
-        rules = dataclasses.replace(PerBlockCurvature(self.rules), **changes).rules
+        rules = dataclasses.replace(self._plain(self.rules), **changes).rules
 
-        return _TemplatedPerBlock(rules) if _all_templated(rules) else PerBlockCurvature(rules)
+        return cast(Any, type(self))(rules) if _all_templated(rules) else self._plain(rules)
 
     def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[Any]:
         """The members' templates, each under its blocks."""
 
         return _templates(self.rules, params, ctx)
+
+
+@pytree
+class _TemplatedPerBlock(_Templated, PerBlockCurvature):
+    """A `PerBlockCurvature` whose members all have templates; `per_block` builds it."""
+
+    _plain: ClassVar[type[Any]] = PerBlockCurvature
+    __repr__ = PerBlockCurvature.__repr__
+    __replace__ = _Templated.__replace__
 
 
 @pytree
@@ -1003,22 +1016,12 @@ class StagedPerBlock:
 
 
 @pytree
-class _TemplatedStagedPerBlock(StagedPerBlock):
+class _TemplatedStagedPerBlock(_Templated, StagedPerBlock):
     """A `StagedPerBlock` whose members all have templates; `per_block` builds it."""
 
+    _plain: ClassVar[type[Any]] = StagedPerBlock
     __repr__ = StagedPerBlock.__repr__
-
-    def __replace__(self, /, **changes: Any) -> StagedPerBlock:
-        """New rules keep the template only if every member has one."""
-
-        rules = dataclasses.replace(StagedPerBlock(self.rules), **changes).rules
-
-        return _TemplatedStagedPerBlock(rules) if _all_templated(rules) else StagedPerBlock(rules)
-
-    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[Any]:
-        """The members' templates, each under its blocks."""
-
-        return _templates(self.rules, params, ctx)
+    __replace__ = _Templated.__replace__
 
 
 @overload

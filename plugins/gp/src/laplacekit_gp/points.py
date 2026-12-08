@@ -366,37 +366,6 @@ def fixed(
 
 
 @pytree
-class _FromDataPass:
-    n_points: int = static()
-
-    def __repr__(self) -> str:
-        return f"from_data({self.n_points})"
-
-    @property
-    def requires(self) -> Requirements:
-        return _requirements()
-
-    def init(self, params: Params, ctx: FitContext, /) -> _Ranked:
-        return _init(params, self.n_points)
-
-    def update(
-        self,
-        stat: _Ranked,
-        params: Params,
-        batch: Batch,
-        generator: torch.Generator,
-        ctx: FitContext,
-        /,
-    ) -> _Ranked:
-        return _batch_rows(stat, batch.inputs, batch.size, generator)
-
-    def finalize(self, stat: _Ranked, /) -> Picked:
-        rows = stat.rows("from_data")
-
-        return Picked(rows.inputs, rows.u, None, stat.seen)
-
-
-@pytree
 class FromData:
     """$m$ training inputs drawn uniformly without replacement. `from_data` builds it.
 
@@ -434,7 +403,38 @@ class FromData:
             What `then` returns, or a pass over the data chained before `then`.
         """
 
-        return chain(_FromDataPass(self.n_points), then)
+        return chain(_FromDataPass(self), then)
+
+
+@pytree
+class _FromDataPass:
+    points: FromData
+
+    def __repr__(self) -> str:
+        return repr(self.points)
+
+    @property
+    def requires(self) -> Requirements:
+        return _requirements()
+
+    def init(self, params: Params, ctx: FitContext, /) -> _Ranked:
+        return _init(params, self.points.n_points)
+
+    def update(
+        self,
+        stat: _Ranked,
+        params: Params,
+        batch: Batch,
+        generator: torch.Generator,
+        ctx: FitContext,
+        /,
+    ) -> _Ranked:
+        return _batch_rows(stat, batch.inputs, batch.size, generator)
+
+    def finalize(self, stat: _Ranked, /) -> Picked:
+        rows = stat.rows("from_data")
+
+        return Picked(rows.inputs, rows.u, None, stat.seen)
 
 
 def from_data(n_points: int, /) -> FromData:
@@ -508,47 +508,6 @@ def _lloyd(x: Tensor, m: int, iters: int) -> Tensor:
 
 
 @pytree
-class _KMeansPass:
-    n_points: int = static()
-    n_iters: int = static()
-
-    def __repr__(self) -> str:
-        return f"kmeans({self.n_points}, n_iters={self.n_iters})"
-
-    @property
-    def requires(self) -> Requirements:
-        return _requirements()
-
-    def init(self, params: Params, ctx: FitContext, /) -> _Ranked:
-        return _init(params, None)
-
-    def update(
-        self,
-        stat: _Ranked,
-        params: Params,
-        batch: Batch,
-        generator: torch.Generator,
-        ctx: FitContext,
-        /,
-    ) -> _Ranked:
-        inputs = _check_inputs(batch.inputs)
-
-        return _batch_rows(stat, inputs, batch.size, generator)
-
-    def finalize(self, stat: _Ranked, /) -> Picked:
-        rows = stat.rows("kmeans")
-        x = cast(Tensor, rows.inputs)  # `update` checked it
-        n = x.shape[0]
-
-        if n <= self.n_points:
-            return Picked(x, rows.u, None, stat.seen)
-
-        snap = _lloyd(x.reshape(n, -1), self.n_points, self.n_iters)
-
-        return Picked(x[snap], rows.u[snap], None, stat.seen)
-
-
-@pytree
 class KMeans:
     """k-means centres of the training inputs, each moved to a data row. `kmeans` builds it.
 
@@ -591,7 +550,47 @@ class KMeans:
             What `then` returns, or a pass over the data chained before `then`.
         """
 
-        return chain(_KMeansPass(self.n_points, self.n_iters), then)
+        return chain(_KMeansPass(self), then)
+
+
+@pytree
+class _KMeansPass:
+    points: KMeans
+
+    def __repr__(self) -> str:
+        return repr(self.points)
+
+    @property
+    def requires(self) -> Requirements:
+        return _requirements()
+
+    def init(self, params: Params, ctx: FitContext, /) -> _Ranked:
+        return _init(params, None)
+
+    def update(
+        self,
+        stat: _Ranked,
+        params: Params,
+        batch: Batch,
+        generator: torch.Generator,
+        ctx: FitContext,
+        /,
+    ) -> _Ranked:
+        inputs = _check_inputs(batch.inputs)
+
+        return _batch_rows(stat, inputs, batch.size, generator)
+
+    def finalize(self, stat: _Ranked, /) -> Picked:
+        rows = stat.rows("kmeans")
+        x = cast(Tensor, rows.inputs)  # `update` checked it
+        n, m = x.shape[0], self.points.n_points
+
+        if n <= m:
+            return Picked(x, rows.u, None, stat.seen)
+
+        snap = _lloyd(x.reshape(n, -1), m, self.points.n_iters)
+
+        return Picked(x[snap], rows.u[snap], None, stat.seen)
 
 
 def kmeans(n_points: int, /, n_iters: int = 20) -> KMeans:
@@ -905,3 +904,27 @@ def check_coords(coords: Tensor, event: int, what: str, /) -> None:
             f"{what} got coordinate {int(coords[i])} for point {i}, outside [0, E) with "
             f"E={event} output entries per example; coordinates index the flattened outputs"
         )
+
+
+def picked_coords(picked: Picked, event: int, device: torch.device, what: str, /) -> Tensor:
+    """One output coordinate per point: the given ones after checking them, else floor(u E)."""
+
+    if picked.coords is not None:
+        check_coords(picked.coords, event, what)
+
+        return picked.coords.to(device)
+
+    return (picked.u * event).floor().long().clamp(max=event - 1).to(device)
+
+
+def pick_points(
+    points: Points, params: Params, ctx: FitContext, then: Callable[[Picked], Pass[R]], /
+) -> Pass[R]:
+    """Run `points.pick`, and raise `TypeError` when it returns `Done` instead of a pass."""
+
+    out = points.pick(params, ctx, then)
+
+    if isinstance(out, Done):
+        raise TypeError(f"{points!r}.pick must hand its points to the next step")
+
+    return out

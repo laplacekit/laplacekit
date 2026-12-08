@@ -410,9 +410,12 @@ def test_sdpa_fits_but_the_linearized_predictive_refuses_before_any_forward():
 
 
 def test_laplace_lora_passes_an_explicit_approx_through():
-    post = laplace_lora(tiny_lora(), loader(), hessian_approx=lk.DiagGGN(), hyper_tuner=None)
+    # Not the default DiagGGN(fisher="mc"), and as cheap: the exact GGN over the vocabulary
+    # takes seconds.
+    approx = lk.DiagGGN(fisher="mc", mc_samples=2)
+    post = laplace_lora(tiny_lora(), loader(), hessian_approx=approx, hyper_tuner=None)
 
-    assert row(post, "hessian_approx").startswith("DiagGGN(")
+    assert row(post, "hessian_approx") == repr(approx)
 
 
 def test_laplace_lora_needs_trainable_parameters():

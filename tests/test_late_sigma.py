@@ -414,11 +414,9 @@ SHAPE_MESSAGE = (
 )
 
 
-@pytest.mark.parametrize(
-    "approx",
-    [lk.DiagGGN(), lk.DenseGGN(), KFAC(), KFAC(fisher="mc"), None],
-    ids=["Diag", "DenseGGN", "KFAC", "KFAC-mc", "default"],
-)
+# The probe raises before any approximation's own code runs: KFAC for its hooks, and the
+# default, which the probe's capabilities pick.
+@pytest.mark.parametrize("approx", [KFAC(), None], ids=["KFAC", "default"])
 @pytest.mark.parametrize("targets", [True, False], ids=["targets", "no-targets"])
 def test_front_door_refuses_a_mismatched_sigma_before_data(approx, targets):
     """The sigma shape is checked against the probe batch's outputs: a `StructureError`

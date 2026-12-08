@@ -110,6 +110,30 @@ def _tuned(what: str, posterior: P, leaves: Mapping[str, Tensor]) -> dict[str, T
     return dict(leaves)
 
 
+def _minimize(
+    what: str,
+    posterior: P,
+    objective: Objective[Any],
+    sigma_init: float | None,
+    n_steps: int,
+    lr: float,
+) -> P:
+    """`objective` minimized over every hyperparameter of `posterior`, on their logs."""
+
+    posterior = _start_sigma(what, core.detach_leaves(posterior), sigma_init)
+    leaves = _tuned(what, posterior, core.hyperparameters(posterior))
+
+    return core.minimize_on_logs(posterior, objective, leaves, n_steps=n_steps, lr=lr, what=what)
+
+
+def _objective_name(objective: Objective[Any]) -> str:
+    """The objective's name for a tuner's repr, without `<locals>`."""
+
+    name = getattr(objective, "__qualname__", type(objective).__name__)
+
+    return name.split(".<locals>")[0]
+
+
 @pytree
 class Minimize:
     """Minimize an objective over every hyperparameter, with L-BFGS on their logs.
@@ -140,9 +164,7 @@ class Minimize:
         _check_sigma_init("Minimize", self.sigma_init)
 
     def __repr__(self) -> str:
-        name = getattr(self.objective, "__qualname__", type(self.objective).__name__)
-
-        return f"Minimize({name.split('.<locals>')[0]})"
+        return f"Minimize({_objective_name(self.objective)})"
 
     def check(self, prior: Prior, likelihood: Likelihood, batch: Batch, /) -> None:
         """Check the prior's `tunable()` before the fit.
@@ -181,11 +203,8 @@ class Minimize:
             ValueError: The objective has no gradient with respect to the hyperparameters.
         """
 
-        posterior = _start_sigma("Minimize", core.detach_leaves(posterior), self.sigma_init)
-        leaves = _tuned("Minimize", posterior, core.hyperparameters(posterior))
-
-        tuned = core.minimize_on_logs(
-            posterior, self.objective, leaves, n_steps=self.n_steps, lr=self.lr
+        tuned = _minimize(
+            "Minimize", posterior, self.objective, self.sigma_init, self.n_steps, self.lr
         )
 
         return _record(tuned, self)
@@ -251,17 +270,13 @@ class MarginalLikelihood:
             ValueError: The posterior has no data-fit term (a fit without targets).
         """
 
-        posterior = core.detach_leaves(posterior)
-        posterior = _start_sigma("MarginalLikelihood", posterior, self.sigma_init)
-        leaves = _tuned("MarginalLikelihood", posterior, core.hyperparameters(posterior))
-
-        tuned = core.minimize_on_logs(
+        tuned = _minimize(
+            "MarginalLikelihood",
             posterior,
             _neg_log_marglik,
-            leaves,
-            n_steps=self.n_steps,
-            lr=self.lr,
-            what="MarginalLikelihood",
+            self.sigma_init,
+            self.n_steps,
+            self.lr,
         )
 
         return _record(tuned, self)
@@ -298,9 +313,7 @@ class GridSearch:
         object.__setattr__(self, "values", grid)
 
     def __repr__(self) -> str:
-        name = getattr(self.objective, "__qualname__", type(self.objective).__name__)
-
-        return f"GridSearch({name.split('.<locals>')[0]}, {len(self.values)} values)"
+        return f"GridSearch({_objective_name(self.objective)}, {len(self.values)} values)"
 
     def check(self, prior: Prior, likelihood: Likelihood, batch: Batch, /) -> None:
         """Check that the prior has a precision to tune.

@@ -231,8 +231,9 @@ post = lk.laplace(
     hessian_approx=lk.KFAC(), hyper_tuner=None,
 )
 before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-lk.predict(post, torch.randn(int(sys.argv[1]), 784))
-print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before)
+for n in sys.argv[1:]:
+    lk.predict(post, torch.randn(int(n), 784))
+    print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before)
 """
 
 
@@ -240,14 +241,12 @@ def test_exact_predict_memory_does_not_grow_with_the_batch():
     import subprocess
     import sys
 
-    def peak(n):
-        out = subprocess.run(
-            [sys.executable, "-c", _PEAK, str(n)], capture_output=True, text=True, check=True
-        )
-
-        return int(out.stdout.split()[-1])  # KiB on Linux
-
-    small, large = peak(20), peak(160)
+    # One process, the small batch first: the peak only grows, so the second number is the
+    # larger batch's peak over the same baseline.
+    out = subprocess.run(
+        [sys.executable, "-c", _PEAK, "20", "160"], capture_output=True, text=True, check=True
+    )
+    small, large = (int(n) for n in out.stdout.split()[-2:])  # KiB on Linux
 
     assert large < 1.5 * small + 100_000, (small, large)
 

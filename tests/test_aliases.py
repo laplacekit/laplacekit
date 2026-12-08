@@ -36,20 +36,23 @@ def _import_fails(monkeypatch, alias, missing):
     monkeypatch.setattr(importlib, "import_module", import_module)
 
 
-@ALIASES
-def test_import_laplacekit_does_not_import_the_plugin(alias):
-    package, libraries = PLUGINS[alias]
-    code = (
-        "import sys\n"
-        "import laplacekit as lk\n"
-        "from laplacekit import *\n"
-        + "".join(f"assert {lib!r} not in sys.modules, '{lib} imported'\n" for lib in libraries[:1])
-        + f"assert {package!r} not in sys.modules, '{package} imported'\n"
-        f"assert {alias!r} not in lk.__all__\n"
-        f"import {package}\n"
-        f"assert lk.{alias} is {package}\n"
-        f"assert lk.{alias}.plugin is {package}.plugin\n"
-    )
+def test_import_laplacekit_does_not_import_the_plugins():
+    """`import laplacekit` and `from laplacekit import *` import no plugin and no library."""
+
+    absent = [lib for _, libraries in PLUGINS.values() for lib in libraries[:1]]
+    absent += [package for package, _ in PLUGINS.values()]
+    code = "import sys\nimport laplacekit as lk\nfrom laplacekit import *\n"
+    code += "".join(f"assert {name!r} not in sys.modules, '{name} imported'\n" for name in absent)
+
+    for alias, (package, _) in PLUGINS.items():
+        code += (
+            f"assert {alias!r} not in lk.__all__\n"
+            f"import {package}\n"
+            f"assert lk.{alias} is {package}\n"
+            f"assert lk.{alias}.plugin is {package}.plugin\n"
+        )
+
+    # One interpreter for every alias: each start costs a second or more.
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
 
     assert run.returncode == 0, run.stderr
@@ -133,159 +136,14 @@ def test_extra_installs_the_plugin(alias):
     assert any(r.marker.evaluate({"extra": "all"}) for r in plugin)
 
 
-def test_subnet_alias_and_plugin_record(monkeypatch):
-    """`lk.subnet` is the first-party `laplacekit-subnet`: an extra of the core, listed by
-    `lk.plugins()` with its public names, and named in the error when it is absent."""
+@ALIASES
+def test_plugins_lists_the_first_party_plugin(alias):
+    """`lk.plugins()` loads each first-party plugin and lists its public names."""
 
-    import laplacekit_subnet
-
-    assert lk.subnet is laplacekit_subnet
-    assert lk.subnet.plugin == lk.Plugin(supports=">=1.0,<2")
-    assert "subnet" in metadata.metadata("laplacekit").get_all("Provides-Extra", [])
-
-    (info,) = [p for p in lk.plugins() if p.name == "laplacekit-subnet"]
+    package = importlib.import_module(PLUGINS[alias][0])
+    (info,) = [p for p in lk.plugins() if p.name == f"laplacekit-{alias}"]
+    public = [name for name in package.__all__ if name not in ("plugin", "health")]
 
     assert info.error is None and info.supported
-    assert [name for name, _ in info.provides] == [
-        "largest_magnitude",
-        "largest_variance",
-        "random",
-        "rescaled_prior",
-        "swag_variance",
-    ]
-
-    monkeypatch.setitem(sys.modules, "laplacekit_subnet", None)
-
-    with pytest.raises(ImportError, match=r'pip install "laplacekit\[subnet\]"'):
-        lk.subnet  # noqa: B018
-
-
-def test_heteroscedastic_alias_and_plugin_record(monkeypatch):
-    """`lk.heteroscedastic` is the first-party `laplacekit-heteroscedastic`: an extra of the
-    core, listed by `lk.plugins()`, and named in the error when it is absent."""
-
-    import laplacekit_heteroscedastic
-
-    assert lk.heteroscedastic is laplacekit_heteroscedastic
-    assert lk.heteroscedastic.plugin == lk.Plugin(supports=">=1.4,<2")
-    assert "heteroscedastic" in metadata.metadata("laplacekit").get_all("Provides-Extra", [])
-
-    (info,) = [p for p in lk.plugins() if p.name == "laplacekit-heteroscedastic"]
-
-    assert info.error is None and info.supported
-    assert [name for name, _ in info.provides] == [
-        "MeanVarianceGaussian",
-        "Moments",
-        "NaturalGaussian",
-        "NaturalHead",
-        "NoisyCategorical",
-        "NoisyHead",
-        "NoisyMC",
-        "NoisyMean",
-        "moments",
-    ]
-
-    monkeypatch.setitem(sys.modules, "laplacekit_heteroscedastic", None)
-
-    with pytest.raises(ImportError, match=r'pip install "laplacekit\[heteroscedastic\]"'):
-        lk.heteroscedastic  # noqa: B018
-
-
-def test_reward_alias_and_plugin_record(monkeypatch):
-    """`lk.reward` is the first-party `laplacekit-reward`: an extra of the core, listed by
-    `lk.plugins()`, and named in the error when it is absent."""
-
-    import laplacekit_reward
-
-    assert lk.reward is laplacekit_reward
-    assert lk.reward.plugin == lk.Plugin(supports=">=1.0,<2")
-    assert "reward" in metadata.metadata("laplacekit").get_all("Provides-Extra", [])
-
-    (info,) = [p for p in lk.plugins() if p.name == "laplacekit-reward"]
-
-    assert info.error is None and info.supported
-    assert [name for name, _ in info.provides] == [
-        "Pair",
-        "bradley_terry",
-        "pair",
-        "pairwise",
-        "prepare_pairs",
-        "prepare_preferences",
-    ]
-
-    monkeypatch.setitem(sys.modules, "laplacekit_reward", None)
-
-    with pytest.raises(ImportError, match=r'pip install "laplacekit\[reward\]"'):
-        lk.reward  # noqa: B018
-
-
-def test_gp_alias_and_plugin_record(monkeypatch):
-    """`lk.gp` is the first-party `laplacekit-gp`: an extra of the core, listed by
-    `lk.plugins()`, and named in the error when it is absent."""
-
-    import laplacekit_gp
-
-    assert lk.gp is laplacekit_gp
-    assert lk.gp.plugin == lk.Plugin(supports=">=1.0,<2")
-    assert "gp" in metadata.metadata("laplacekit").get_all("Provides-Extra", [])
-
-    (info,) = [p for p in lk.plugins() if p.name == "laplacekit-gp"]
-
-    assert info.error is None and info.supported
-    names = [name for name, _ in info.provides]
-    assert names == [
-        "MAX_BASIS_ENTRIES",
-        "MAX_CONTEXT_JACOBIAN_ENTRIES",
-        "MAX_KMEANS_ENTRIES",
-        "RBF",
-        "Drawn",
-        "FSPPosterior",
-        "FunctionPrior",
-        "Kernel",
-        "Matern",
-        "ELLA",
-        "NystromGP",
-        "Periodic",
-        "Picked",
-        "Points",
-        "Product",
-        "RangePrecision",
-        "Sum",
-        "VaLLA",
-        "VariationalGP",
-        "fit_variational",
-        "fixed",
-        "from_data",
-        "fsp_laplace",
-        "grid",
-        "kmeans",
-        "rkhs_norm",
-        "uniform",
-        "variational_loss",
-    ]
-
-    monkeypatch.setitem(sys.modules, "laplacekit_gp", None)
-
-    with pytest.raises(ImportError, match=r'pip install "laplacekit\[gp\]"'):
-        lk.gp  # noqa: B018
-
-
-def test_marglik_alias_and_plugin_record(monkeypatch):
-    """`lk.marglik` is the first-party `laplacekit-marglik`: an extra of the core, listed by
-    `lk.plugins()`, and named in the error when it is absent."""
-
-    import laplacekit_marglik
-
-    assert lk.marglik is laplacekit_marglik
-    assert lk.marglik.plugin == lk.Plugin(supports=">=1.0,<2")
-    assert "marglik" in metadata.metadata("laplacekit").get_all("Provides-Extra", [])
-
-    (info,) = [p for p in lk.plugins() if p.name == "laplacekit-marglik"]
-
-    assert info.error is None and info.supported
-    assert [name for name, _ in info.provides] == ["Trained", "train"]
-
-    monkeypatch.setitem(sys.modules, "laplacekit_marglik", None)
-
-    with pytest.raises(ImportError, match=r'pip install "laplacekit\[marglik\]"'):
-        lk.marglik  # noqa: B018
+    assert info.supports == package.plugin.supports
+    assert [name for name, _ in info.provides] == public

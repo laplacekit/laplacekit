@@ -58,7 +58,7 @@ from laplacekit.core import (
     static,
     tree_map,
 )
-from laplacekit.kfac import KFAC, Fisher
+from laplacekit.kfac import KFAC, Fisher, _check_fisher, _check_mc
 from laplacekit.likelihoods import _can_mask
 
 D = TypeVar("D", infer_variance=True)
@@ -90,6 +90,10 @@ r"""`"exact"`: the likelihood's closed form. `"mc"`: the MC Fisher with `mc_samp
 from the batch's generator. `"observed"`: the Hessian of $-\log p(y \mid f)$ at the batch's targets,
 which can be indefinite (a heteroscedastic Gaussian), so the curvature can be too."""
 
+_JacobianKind = TypeAliasType("_JacobianKind", Literal["exact", "observed"])
+"""The output Hessians of `DiagGGN` and `DenseGGN` through Jacobians: `"mc"` goes to the
+per-example gradients instead."""
+
 
 def _weights(batch: Batch, like: Tensor) -> Tensor:
     """Per-example weights in `like`'s dtype (the statistic's)."""
@@ -116,39 +120,13 @@ def _lead(x: Any) -> Any:
     return tree_map(add, x)
 
 
-def _requires(kind: _OutputHessianKind) -> Requirements:
+def _requires(kind: _JacobianKind) -> Requirements:
     return Requirements(
         vjp=True,
         vmap=True,
         needs_targets=kind == "observed",
         needs_closed_form_hessian=kind == "exact",
-        needs_sample=kind == "mc",
     )
-
-
-def _check_options(method: object, mc_samples: int) -> None:
-    if mc_samples < 1:
-        raise ValueError(f"{type(method).__name__} needs mc_samples >= 1, got {mc_samples}")
-
-
-def _check_mc(method: object, fisher: str, mc_samples: int | None) -> None:
-    name = type(method).__name__
-
-    if mc_samples is not None and fisher != "mc":
-        raise ValueError(f'{name}: mc_samples only applies to fisher="mc", got fisher={fisher!r}')
-
-    if mc_samples is not None and mc_samples < 1:
-        raise ValueError(f"{name} needs mc_samples >= 1, got {mc_samples}")
-
-
-def _check_fisher(method: object, fisher: str, observed: bool) -> None:
-    name = type(method).__name__
-
-    if fisher not in ("exact", "mc", "empirical"):
-        raise ValueError(f'{name} takes fisher="exact", "mc" or "empirical", got {fisher!r}')
-
-    if observed and fisher != "exact":
-        raise ValueError(f'{name}: observed=True replaces the Fisher, so it needs fisher="exact"')
 
 
 def _dense_event_hint(lik: Likelihood) -> str:
@@ -191,11 +169,11 @@ def _check_event(kind: _OutputHessianKind, ctx: FitContext, what: str) -> None:
 
 def _output_hessian(
     kind: _OutputHessianKind,
-    mc_samples: int,
     ctx: FitContext,
     f: Tensor,
     batch: Batch,
     generator: torch.Generator,
+    mc_samples: int = 1,
 ) -> OutputHessian:
     if kind != "observed":
         return output_hessian(
@@ -222,32 +200,33 @@ def _mat_shape(ctx: FitContext, b: str) -> tuple[int, ...]:
     return (ctx.layout.size(b),) * 2
 
 
+def _zero_weight(params: Params) -> Tensor:
+    """A 0-dim zero in the statistic's dtype (`stat_dtype`), on the params' device."""
+
+    p = next(iter(params.values()))
+
+    return torch.zeros((), dtype=core.stat_dtype(p.dtype), device=p.device)
+
+
 def _zero_stat(
     params: Params, ctx: FitContext, shape: Callable[[FitContext, str], tuple[int, ...]]
 ) -> SumStat:
-    p = next(iter(params.values()))
-    dtype = core.stat_dtype(p.dtype)
+    zero = _zero_weight(params)
 
-    return SumStat(
-        {b: torch.zeros(shape(ctx, b), dtype=dtype, device=p.device) for b in ctx.layout.blocks},
-        torch.zeros((), dtype=dtype, device=p.device),
-    )
+    return SumStat({b: zero.new_zeros(shape(ctx, b)) for b in ctx.layout.blocks}, zero)
+
+
+def _joint_sizes(ctx: FitContext) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Each block's name and flat size, in layout order, and their total."""
+
+    sizes = tuple((b, ctx.layout.size(b)) for b in ctx.layout.blocks)
+
+    return sizes, sum(n for _, n in sizes)
 
 
 def _check_total(weight: Tensor) -> None:
     if bool(weight == 0):
         raise ValueError("cannot finalize: total weight is zero")
-
-
-def _finalize_diag(stat: SumStat) -> BlockDiag[core.Diag]:
-    _check_total(stat.weight)
-    return BlockDiag({b: core.Diag(v / stat.weight) for b, v in stat.sum.items()})
-
-
-def _diag_template(params: Params, ctx: FitContext) -> BlockDiag[core.Diag]:
-    zero = _zero_stat(params, ctx, _vec_shape)
-
-    return BlockDiag({b: core.Diag(v) for b, v in zero.sum.items()})
 
 
 def _flat_blocks(ctx: FitContext, per_param: Mapping[str, Tensor], n: int) -> dict[str, Tensor]:
@@ -305,9 +284,8 @@ def _init_dense(params: Params, ctx: FitContext, joint: bool) -> _DenseStat:
     if not joint:
         return _zero_stat(params, ctx, _mat_shape)
 
-    sizes = tuple((b, ctx.layout.size(b)) for b in ctx.layout.blocks)
-    total = sum(n for _, n in sizes)
-    zero = _zero_stat(params, ctx, _vec_shape).weight
+    sizes, total = _joint_sizes(ctx)
+    zero = _zero_weight(params)
 
     return _JointStat({_JOINT: zero.new_zeros(total, total)}, zero, sizes)
 
@@ -324,28 +302,130 @@ def _joined(per_block: Mapping[str, Tensor], stat: _DenseStat) -> Mapping[str, T
     return per_block
 
 
-def _finalize_dense(stat: _DenseStat) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-    _check_total(stat.weight)
+class _DiagSum:
+    """`init`, `finalize` and `template` of a method that sums a diagonal per block."""
 
-    if isinstance(stat, _JointStat):
-        return Joint(core.Dense(stat.sum[_JOINT] / stat.weight), stat.sizes)
+    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
+        """Zero diagonals per block.
 
-    return BlockDiag({b: core.Dense(v / stat.weight) for b, v in stat.sum.items()})
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
+        """
+
+        return _zero_stat(params, ctx, _vec_shape)
+
+    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
+        r"""$\bar{C}$ per block, as `Diag` operators.
+
+        Args:
+            stat: The statistic over all the data, after `all_reduce`.
+
+        Returns:
+            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
+            multiplies it by `scale`.
+        """
+
+        _check_total(stat.weight)
+
+        return BlockDiag({b: core.Diag(v / stat.weight) for b, v in stat.sum.items()})
+
+    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
+        """Zero `Diag` operators per block.
+
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            A zero operator with the operator types, blocks, static fields, leaf shapes
+            and dtypes that `finalize` returns.
+        """
+
+        zero = _zero_stat(params, ctx, _vec_shape)
+
+        return BlockDiag({b: core.Diag(v) for b, v in zero.sum.items()})
 
 
-def _dense_template(
-    params: Params, ctx: FitContext, joint: bool
-) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-    zero = _init_dense(params, ctx, joint)
+class _DenseSum:
+    """`init`, `finalize` and `template` of a method that sums a matrix per block.
 
-    if isinstance(zero, _JointStat):
-        return Joint(core.Dense(zero.sum[_JOINT]), zero.sizes)
+    Or one matrix over all blocks when the method's `joint` field is set.
+    """
 
-    return BlockDiag({b: core.Dense(v) for b, v in zero.sum.items()})
+    @property
+    def joint(self) -> bool:
+        """Keep one matrix over all blocks. Each method sets it as a field."""
+
+        raise NotImplementedError
+
+    def init(self, params: Params, ctx: FitContext, /) -> _DenseStat:
+        """Zero matrices per block, or one over all blocks with `joint=True`.
+
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
+        """
+
+        return _init_dense(params, ctx, self.joint)
+
+    def finalize(self, stat: _DenseStat, /) -> BlockDiag[core.Dense] | Joint[core.Dense]:
+        r"""$\bar{C}$ as `Dense` operators per block, or one `Joint` with `joint=True`.
+
+        Args:
+            stat: The statistic over all the data, after `all_reduce`.
+
+        Returns:
+            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
+            multiplies it by `scale`.
+        """
+
+        _check_total(stat.weight)
+
+        if isinstance(stat, _JointStat):
+            return Joint(core.Dense(stat.sum[_JOINT] / stat.weight), stat.sizes)
+
+        return BlockDiag({b: core.Dense(v / stat.weight) for b, v in stat.sum.items()})
+
+    def template(
+        self, params: Params, ctx: FitContext, /
+    ) -> BlockDiag[core.Dense] | Joint[core.Dense]:
+        """Zero `Dense` operators, per block or one `Joint`.
+
+        Args:
+            params: The params the curvature is taken at.
+            ctx: The fit's context.
+
+        Returns:
+            A zero operator with the operator types, blocks, static fields, leaf shapes
+            and dtypes that `finalize` returns.
+        """
+
+        zero = _init_dense(params, ctx, self.joint)
+
+        if isinstance(zero, _JointStat):
+            return Joint(core.Dense(zero.sum[_JOINT]), zero.sizes)
+
+        return BlockDiag({b: core.Dense(v) for b, v in zero.sum.items()})
+
+
+def _batch_targets(batch: Batch, what: str) -> Targets:
+    """The batch's targets, which `what` needs."""
+
+    if batch.targets is None:
+        raise CapabilityError(f"{what} needs targets, but the batch has none")
+
+    return batch.targets
 
 
 @pytree
-class _DiagJacobian:
+class _DiagJacobian(_DiagSum):
     r"""Exact diagonal GGN, $C_n = \operatorname{diag}(J_n^\top H_n J_n)$.
 
     Per example, $E$ VJPs (one per entry $c$ of $f_n$) with cotangents $A_n e_c$, where
@@ -357,18 +437,10 @@ class _DiagJacobian:
     $H_n e_c$ instead: $\sum_c (J_n^\top e_c) \odot (J_n^\top H_n e_c)$.
 
     Args:
-        output_hessian: Picks $H_n$ (see `_OutputHessianKind`).
-        mc_samples: Draws for the MC Fisher. Only the MC Fisher uses it.
-
-    Raises:
-        ValueError: `mc_samples` is below 1.
+        output_hessian: Picks $H_n$, the closed form or the observed Hessian.
     """
 
-    output_hessian: _OutputHessianKind = static(default="exact")
-    mc_samples: int = static(default=1)
-
-    def __post_init__(self) -> None:
-        _check_options(self, self.mc_samples)
+    output_hessian: _JacobianKind = static(default="exact")
 
     @property
     def requires(self) -> Requirements:
@@ -377,22 +449,11 @@ class _DiagJacobian:
         return _requires(self.output_hessian)
 
     def init(self, params: Params, ctx: FitContext, /) -> SumStat:
-        """Zero diagonals per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-
-        Raises:
-            StructureError: $H_n$ is dense (the MC Fisher, or `"observed"`) and the probe's
-                event size exceeds `MAX_DENSE_EVENT`.
-        """
+        """The zero statistic, after refusing a dense $H_n$ above `MAX_DENSE_EVENT`."""
 
         _check_event(self.output_hessian, ctx, "DiagGGN")
-        return _zero_stat(params, ctx, _vec_shape)
+
+        return super().init(params, ctx)
 
     def update(
         self,
@@ -422,15 +483,15 @@ class _DiagJacobian:
                 needs targets to mask and the batch has none.
             StructureError: The likelihood refuses the outputs or targets, or its mask is
                 not bool or not shaped like $f$ without its event axes, or $H_n$ is dense
-                (the MC Fisher, or `"observed"`) and the event size exceeds
-                `MAX_DENSE_EVENT` (checked here when the probe did not record it).
+                (`"observed"`) and the event size exceeds `MAX_DENSE_EVENT` (checked here
+                when the probe did not record it).
         """
 
         p = dict(params)
         n = batch.size
         f = _forward(ctx, p, batch)
         w = _weights(batch, stat.weight)
-        hess = _output_hessian(self.output_hessian, self.mc_samples, ctx, f, batch, generator)
+        hess = _output_hessian(self.output_hessian, ctx, f, batch, generator)
         event = f[0].numel()
         observed = self.output_hessian == "observed"
 
@@ -464,57 +525,22 @@ class _DiagJacobian:
 
         return SumStat(sums, stat.weight + w.sum())
 
-    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
-        r"""$\bar{C}$ per block, as `Diag` operators.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_diag(stat)
-
-    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
-        """Zero `Diag` operators per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _diag_template(params, ctx)
-
 
 @pytree
-class _DenseJacobian:
+class _DenseJacobian(_DenseSum):
     r"""Dense GGN, $C_n = J_n^\top H_n J_n$, with $J_n$ from `jacrev`.
 
     So $\bar{C} = \frac{1}{W} \sum_n w_n J_n^\top H_n J_n$. Per block by default:
     cross-block entries are not stored.
 
     Args:
-        output_hessian: Picks $H_n$ (see `_OutputHessianKind`).
-        mc_samples: Draws for the MC Fisher. Only the MC Fisher uses it.
+        output_hessian: Picks $H_n$, the closed form or the observed Hessian.
         joint: Keep one matrix over all blocks, in layout order, as a `Joint`
             (laplace-torch's `hessian_structure="full"` over several layers).
-
-    Raises:
-        ValueError: `mc_samples` is below 1.
     """
 
-    output_hessian: _OutputHessianKind = static(default="exact")
-    mc_samples: int = static(default=1)
+    output_hessian: _JacobianKind = static(default="exact")
     joint: bool = static(default=False)
-
-    def __post_init__(self) -> None:
-        _check_options(self, self.mc_samples)
 
     @property
     def requires(self) -> Requirements:
@@ -523,22 +549,11 @@ class _DenseJacobian:
         return _requires(self.output_hessian)
 
     def init(self, params: Params, ctx: FitContext, /) -> _DenseStat:
-        """Zero matrices per block, or one over all blocks with `joint=True`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-
-        Raises:
-            StructureError: $H_n$ is dense (the MC Fisher, or `"observed"`) and the probe's
-                event size exceeds `MAX_DENSE_EVENT`.
-        """
+        """The zero statistic, after refusing a dense $H_n$ above `MAX_DENSE_EVENT`."""
 
         _check_event(self.output_hessian, ctx, "DenseGGN")
-        return _init_dense(params, ctx, self.joint)
+
+        return super().init(params, ctx)
 
     def update(
         self,
@@ -577,7 +592,7 @@ class _DenseJacobian:
         n = batch.size
         f = _forward(ctx, p, batch)
         w = _weights(batch, stat.weight)
-        hess = _output_hessian(self.output_hessian, self.mc_samples, ctx, f, batch, generator)
+        hess = _output_hessian(self.output_hessian, ctx, f, batch, generator)
         h = hess.dense().reshape(n, f[0].numel(), -1).to(w.dtype)
 
         def one(x: Any) -> Mapping[str, Tensor]:
@@ -601,38 +616,9 @@ class _DenseJacobian:
 
         return replace(stat, sum=sums, weight=stat.weight + w.sum())
 
-    def finalize(self, stat: _DenseStat, /) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        r"""$\bar{C}$ as `Dense` operators per block, or one `Joint` with `joint=True`.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_dense(stat)
-
-    def template(
-        self, params: Params, ctx: FitContext, /
-    ) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        """Zero `Dense` operators, per block or one `Joint`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _dense_template(params, ctx, self.joint)
-
 
 @pytree
-class _DiagSampled:
+class _DiagSampled(_DiagSum):
     r"""Diagonal sampled Fisher from plain backward passes. Works on any model.
 
     Targets are always drawn from the model; targets in the batch are ignored. For each of
@@ -655,19 +641,6 @@ class _DiagSampled:
         """Needs a likelihood that can sample targets, and nothing from the model."""
 
         return Requirements(needs_sample=True)
-
-    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
-        """Zero diagonals per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-        """
-
-        return _zero_stat(params, ctx, _vec_shape)
 
     def update(
         self,
@@ -730,36 +703,9 @@ class _DiagSampled:
 
         return SumStat(sums, stat.weight + w.sum().detach())
 
-    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
-        r"""$\bar{C}$ per block, as `Diag` operators.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_diag(stat)
-
-    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
-        """Zero `Diag` operators per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _diag_template(params, ctx)
-
 
 @pytree
-class _DenseSampled:
+class _DenseSampled(_DenseSum):
     r"""Dense sampled Fisher from per-example gradients of drawn targets.
 
     $$\bar{C} = \frac{1}{W} \sum_n w_n \frac{1}{S} \sum_s g_{ns} g_{ns}^\top, \qquad
@@ -784,19 +730,6 @@ class _DenseSampled:
         """Needs a likelihood that can sample targets, and nothing from the model."""
 
         return Requirements(needs_sample=True)
-
-    def init(self, params: Params, ctx: FitContext, /) -> _DenseStat:
-        """Zero matrices per block, or one over all blocks with `joint=True`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-        """
-
-        return _init_dense(params, ctx, self.joint)
 
     def update(
         self,
@@ -829,7 +762,6 @@ class _DenseSampled:
                 mask is not bool or not shaped like its `log_prob`.
         """
 
-        n = batch.size
         w = _weights(batch, stat.weight)
 
         with torch.no_grad():
@@ -839,12 +771,7 @@ class _DenseSampled:
 
         for _ in range(self.mc_samples):
             y = sample(ctx.likelihood, f, generator=generator)
-
-            if ctx.caps.vmap:
-                per = _vmap_grads(ctx, dict(params), batch.inputs, y, targets=batch.targets)
-                g = _flat_blocks(ctx, per, n)
-            else:
-                g = _loop_grads(ctx, params, batch, y, targets=batch.targets)
+            g = _per_example_grads(ctx, params, batch, y, targets=batch.targets)
 
             for k, gk in _joined(g, stat).items():
                 gk = gk.to(w.dtype)
@@ -852,38 +779,9 @@ class _DenseSampled:
 
         return replace(stat, sum=sums, weight=stat.weight + w.sum())
 
-    def finalize(self, stat: _DenseStat, /) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        r"""$\bar{C}$ as `Dense` operators per block, or one `Joint` with `joint=True`.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_dense(stat)
-
-    def template(
-        self, params: Params, ctx: FitContext, /
-    ) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        """Zero `Dense` operators, per block or one `Joint`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _dense_template(params, ctx, self.joint)
-
 
 @pytree
-class _DiagEmpirical:
+class _DiagEmpirical(_DiagSum):
     r"""Diagonal empirical Fisher at the batch's targets.
 
     $$\bar{C} = \frac{1}{W} \sum_n w_n g_n^{\odot 2}, \qquad
@@ -904,19 +802,6 @@ class _DiagEmpirical:
         """Needs targets, and a likelihood without late hyperparameters."""
 
         return Requirements(needs_targets=True, late_scale=False)
-
-    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
-        """Zero diagonals per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-        """
-
-        return _zero_stat(params, ctx, _vec_shape)
 
     def update(
         self,
@@ -947,55 +832,17 @@ class _DiagEmpirical:
                 not bool or not shaped like its `log_prob`.
         """
 
-        y = batch.targets
-
-        if y is None:
-            raise CapabilityError(
-                'DiagGGN(fisher="empirical") needs targets, but the batch has none'
-            )
-
-        n = batch.size
+        y = _batch_targets(batch, 'DiagGGN(fisher="empirical")')
         w = _weights(batch, stat.weight)
-
-        if ctx.caps.vmap:
-            g = _flat_blocks(ctx, _vmap_grads(ctx, dict(params), batch.inputs, y), n)
-        else:
-            g = _loop_grads(ctx, params, batch, y)
+        g = _per_example_grads(ctx, params, batch, y)
 
         sums = {b: s + (w.unsqueeze(1) * g[b].to(w.dtype) ** 2).sum(0) for b, s in stat.sum.items()}
 
         return SumStat(sums, stat.weight + w.sum())
 
-    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
-        r"""$\bar{C}$ per block, as `Diag` operators.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_diag(stat)
-
-    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
-        """Zero `Diag` operators per block.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _diag_template(params, ctx)
-
 
 @pytree
-class _DenseEmpirical:
+class _DenseEmpirical(_DenseSum):
     r"""Dense empirical Fisher at the batch's targets.
 
     $$\bar{C} = \frac{1}{W} \sum_n w_n g_n g_n^\top, \qquad
@@ -1015,19 +862,6 @@ class _DenseEmpirical:
         """Needs targets, and a likelihood without late hyperparameters."""
 
         return Requirements(needs_targets=True, late_scale=False)
-
-    def init(self, params: Params, ctx: FitContext, /) -> _DenseStat:
-        """Zero matrices per block, or one over all blocks with `joint=True`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-        """
-
-        return _init_dense(params, ctx, self.joint)
 
     def update(
         self,
@@ -1058,20 +892,9 @@ class _DenseEmpirical:
                 not bool or not shaped like its `log_prob`.
         """
 
-        y = batch.targets
-
-        if y is None:
-            raise CapabilityError(
-                'DenseGGN(fisher="empirical") needs targets, but the batch has none'
-            )
-
-        n = batch.size
+        y = _batch_targets(batch, 'DenseGGN(fisher="empirical")')
         w = _weights(batch, stat.weight)
-
-        if ctx.caps.vmap:
-            g = _flat_blocks(ctx, _vmap_grads(ctx, dict(params), batch.inputs, y), n)
-        else:
-            g = _loop_grads(ctx, params, batch, y)
+        g = _per_example_grads(ctx, params, batch, y)
 
         sums = {
             k: stat.sum[k] + torch.einsum("n,np,nq->pq", w, gk.to(w.dtype), gk.to(w.dtype))
@@ -1079,35 +902,6 @@ class _DenseEmpirical:
         }
 
         return replace(stat, sum=sums, weight=stat.weight + w.sum())
-
-    def finalize(self, stat: _DenseStat, /) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        r"""$\bar{C}$ as `Dense` operators per block, or one `Joint` with `joint=True`.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_dense(stat)
-
-    def template(
-        self, params: Params, ctx: FitContext, /
-    ) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        """Zero `Dense` operators, per block or one `Joint`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _dense_template(params, ctx, self.joint)
 
 
 def _restricted(
@@ -1168,7 +962,7 @@ def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
 
 
 @pytree
-class _DiagSplit:
+class _DiagSplit(_DiagSum):
     r"""The exact (or observed, or empirical) GGN diagonal, through hessiankit where it can.
 
     The blocks `_hooked_blocks` picks go to hessiankit, which backpropagates each output
@@ -1204,7 +998,7 @@ class _DiagSplit:
         return self._autograd().requires
 
     def init(self, params: Params, ctx: FitContext, /) -> SumStat:
-        """Zero diagonals per block, as the autograd path gives them."""
+        """Zero diagonals per block, after the autograd path's checks."""
 
         return self._autograd().init(params, ctx)
 
@@ -1299,16 +1093,6 @@ class _DiagSplit:
             start += state["step"]
 
         return sums
-
-    def finalize(self, stat: SumStat, /) -> BlockDiag[core.Diag]:
-        r"""$\bar{C}$ per block, as `Diag` operators."""
-
-        return _finalize_diag(stat)
-
-    def template(self, params: Params, ctx: FitContext, /) -> BlockDiag[core.Diag]:
-        """Zero `Diag` operators per block."""
-
-        return _diag_template(params, ctx)
 
 
 class _Delegating(Generic[D]):
@@ -1499,7 +1283,7 @@ class DenseGGN(_Delegating[BlockDiag[core.Dense] | Joint[core.Dense]]):
 
 
 @pytree
-class DenseHessian:
+class DenseHessian(_DenseSum):
     r"""Exact Hessian of the negative log-likelihood at the batch's targets.
 
     $$C_n = -\nabla_\theta^2 \log p(y_n \mid f(x_n; \theta)),$$
@@ -1531,19 +1315,6 @@ class DenseHessian:
 
         return Requirements(vjp=True, vjp_twice=True, vmap=True, needs_targets=True)
 
-    def init(self, params: Params, ctx: FitContext, /) -> _DenseStat:
-        """Zero matrices per block, or one over all blocks with `joint=True`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A statistic $e$ with $e + s = s$ for every statistic $s$ of this fit.
-        """
-
-        return _init_dense(params, ctx, self.joint)
-
     def update(
         self,
         stat: _DenseStat,
@@ -1573,11 +1344,7 @@ class DenseHessian:
                 not bool or not shaped like its `log_prob`.
         """
 
-        y = batch.targets
-
-        if y is None:
-            raise CapabilityError("DenseHessian needs targets, but the batch has none")
-
+        y = _batch_targets(batch, "DenseHessian")
         p = dict(params)
         w = _weights(batch, stat.weight)
 
@@ -1607,35 +1374,6 @@ class DenseHessian:
             sums[k] = sums[k] + h.to(w.dtype)
 
         return replace(stat, sum=sums, weight=stat.weight + w.sum())
-
-    def finalize(self, stat: _DenseStat, /) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        r"""$\bar{C}$ as `Dense` operators per block, or one `Joint` with `joint=True`.
-
-        Args:
-            stat: The statistic over all the data, after `all_reduce`.
-
-        Returns:
-            The per-example average $\bar{C} = \sum_n w_n C_n / \sum_n w_n$. The posterior
-            multiplies it by `scale`.
-        """
-
-        return _finalize_dense(stat)
-
-    def template(
-        self, params: Params, ctx: FitContext, /
-    ) -> BlockDiag[core.Dense] | Joint[core.Dense]:
-        """Zero `Dense` operators, per block or one `Joint`.
-
-        Args:
-            params: The params the curvature is taken at.
-            ctx: The fit's context.
-
-        Returns:
-            A zero operator with the operator types, blocks, static fields, leaf shapes
-            and dtypes that `finalize` returns.
-        """
-
-        return _dense_template(params, ctx, self.joint)
 
 
 def _draw_test_matrix(seed: int, p: int, k: int) -> Tensor:
@@ -1742,8 +1480,7 @@ class LowRankGGN:
         """
 
         _check_event(self.fisher, ctx, "LowRankGGN")
-        sizes = tuple((b, ctx.layout.size(b)) for b in ctx.layout.blocks)
-        total = sum(n for _, n in sizes)
+        sizes, total = _joint_sizes(ctx)
         k = self.rank + self.oversample
 
         if k > total:
@@ -1753,7 +1490,7 @@ class LowRankGGN:
                 f"must be at most {total}"
             )
 
-        zero = _zero_stat(params, ctx, _vec_shape).weight
+        zero = _zero_weight(params)
 
         return _JointStat({_JOINT: zero.new_zeros(total, k)}, zero, sizes, ctx.seed)
 
@@ -1801,7 +1538,7 @@ class LowRankGGN:
         p = dict(params)
         f = _forward(ctx, p, batch)
         w = _weights(batch, stat.weight)
-        hess = _output_hessian(self.fisher, self.mc_samples or 1, ctx, f, batch, generator)
+        hess = _output_hessian(self.fisher, ctx, f, batch, generator, self.mc_samples or 1)
 
         blocks = [b for b, _ in stat.sizes]
         fitted = {n: p[n] for b in blocks for n in ctx.layout.blocks[b]}
@@ -1901,9 +1638,8 @@ class LowRankGGN:
             and dtypes that `finalize` returns.
         """
 
-        sizes = tuple((b, ctx.layout.size(b)) for b in ctx.layout.blocks)
-        total = sum(n for _, n in sizes)
-        zero = _zero_stat(params, ctx, _vec_shape).weight
+        sizes, total = _joint_sizes(ctx)
+        zero = _zero_weight(params)
         op = core.LowRankPlusDiag(
             zero.new_zeros(total, self.rank), zero.new_zeros(self.rank), zero.new_zeros(total)
         )
@@ -1945,6 +1681,23 @@ def _vmap_grads(
         return vmap(one)(inputs, y)
 
     return vmap(one)(inputs, y, targets)
+
+
+def _per_example_grads(
+    ctx: FitContext, params: Params, batch: Batch, y: Targets, *, targets: _BatchTargets = ...
+) -> dict[str, Tensor]:
+    """Per-example gradients, block -> [N, P_b].
+
+    From `vmap(grad)` when the probe found vmap, else from `_loop_grads`. `targets` is as
+    in `_vmap_grads`.
+    """
+
+    if not ctx.caps.vmap:
+        return _loop_grads(ctx, params, batch, y, targets=targets)
+
+    per = _vmap_grads(ctx, dict(params), batch.inputs, y, targets=targets)
+
+    return _flat_blocks(ctx, per, batch.size)
 
 
 def _loop_grads(

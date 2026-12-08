@@ -39,8 +39,9 @@ endif
 # Examples:
 #   make test
 #   make test TESTS=tests/test_front.py ARGS='-k tune'
+# The tests run in parallel, one worker per CPU (pytest-xdist); `ARGS='-n 0'` runs them serially.
 test:
-	$(UV) pytest $(TESTS) -q $(ARGS)
+	$(UV) pytest $(TESTS) -q -n auto $(ARGS)
 
 lint:
 	$(UV) ruff check

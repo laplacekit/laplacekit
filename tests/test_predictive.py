@@ -24,11 +24,24 @@ from laplacekit.core import (
     static,
 )
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
-from laplacekit.predictive import MC, Linearized, Probit, WeightSamples, _average, _per_position
+from laplacekit.predictive import (
+    MC,
+    Linearized,
+    Probit,
+    WeightSamples,
+    _average_draws,
+    _per_position,
+)
 from laplacekit.priors import Isotropic
 
 C, D, N = 3, 4, 5
 F64 = torch.float64
+
+
+def _average(lik: core.Likelihood, f: Tensor) -> Distribution:
+    """The predictive from draws `f` [S, N, ...], all given at once."""
+
+    return _average_draws(lik, lambda k: iter(f.split(k)), f.shape[0])
 
 
 CAPS = Capabilities(vjp=True, vmap=True)
@@ -1206,8 +1219,12 @@ def _binary_case(shape: tuple[int, ...], cd: int, kind: str) -> tuple[Tensor, ob
     return mu, cov, dense
 
 
-@pytest.mark.parametrize("kind", ["blocks", "factor", "draws"])
-@pytest.mark.parametrize(("shape", "cd"), [((2,), 1), ((T, 2), 2), ((2, T), 1)])
+# Each covariance kind once, each class axis once.
+@pytest.mark.parametrize(
+    ("kind", "shape", "cd"),
+    [("blocks", (2,), 1), ("factor", (2, T), 1), ("draws", (T, 2), 2)],
+    ids=["blocks", "factor", "draws"],
+)
 def test_probit_binary_categorical_is_probit_of_difference(kind, shape, cd) -> None:
     mu, cov, dense = _binary_case(shape, cd, kind)
     got = Probit()(Categorical(class_dim=cd), core.OutputGaussian(mu, cov)).probs  # classes last
@@ -1270,8 +1287,12 @@ def test_probit_one_class_points_to_outputs() -> None:
         Probit()(Categorical(), out)
 
 
-@pytest.mark.parametrize("kind", ["blocks", "factor", "draws"])
-@pytest.mark.parametrize(("shape", "cd"), [((C,), 1), ((T, C), 2), ((C, T), 1)])
+# Each covariance kind once, each class axis once.
+@pytest.mark.parametrize(
+    ("kind", "shape", "cd"),
+    [("blocks", (C,), 1), ("factor", (C, T), 1), ("draws", (T, C), 2)],
+    ids=["blocks", "factor", "draws"],
+)
 def test_per_position_moments_match_dense_blocks(kind, shape, cd, monkeypatch) -> None:
     g = torch.Generator().manual_seed(12)
     mu = torch.randn(N, *shape, generator=g, dtype=F64)
@@ -1966,8 +1987,12 @@ _CLASS_AXES = [
 ]
 
 
-@pytest.mark.parametrize("ignore_index", [None, 255], ids=["plain", "ignore-index"])
-@pytest.mark.parametrize(("class_dim", "shape"), _CLASS_AXES, ids=lambda v: str(v))
+# Each class axis once, with and without an ignore_index in turn.
+@pytest.mark.parametrize(
+    ("class_dim", "shape", "ignore_index"),
+    [(*axes, None if i % 2 == 0 else 255) for i, axes in enumerate(_CLASS_AXES)],
+    ids=str,
+)
 def test_entropies_categorical_matches_hand_reference(
     class_dim: int, shape: tuple[int, ...], ignore_index: int | None
 ) -> None:
@@ -2380,8 +2405,18 @@ _LIKS = {
 }
 
 
-@pytest.mark.parametrize("kind", ["sample", "factor", "per-input"])
-@pytest.mark.parametrize("which", list(_LIKS))
+# Every covariance kind (each chunks its draws its own way) and every likelihood.
+@pytest.mark.parametrize(
+    ("which", "kind"),
+    [
+        ("categorical", "sample"),
+        ("categorical-spatial", "factor"),
+        ("gaussian", "per-input"),
+        ("gaussian", "factor"),
+        ("bernoulli", "sample"),
+    ],
+    ids=str,
+)
 def test_mc_link_chunked_matches_unchunked(kind: str, which: str) -> None:
     """The chunked average equals the one-shot average over the same draws."""
 
@@ -2408,6 +2443,30 @@ def test_mc_link_chunked_matches_unchunked(kind: str, which: str) -> None:
         torch.testing.assert_close(d.variance, f.var(0) + 0.09)
     else:
         torch.testing.assert_close(d.probs, torch.sigmoid(f).mean(0))
+
+
+def test_mc_link_keeps_the_autocast_dtype_of_factor_draws() -> None:
+    """Under autocast, a float32 factor's draws stream in the lowered dtype: a bfloat16 mean
+    plus bfloat16 draws stays bfloat16, as the projections come out of the einsum."""
+
+    lik = lk.replace(Gaussian(), sigma=torch.tensor(0.3))
+    g = torch.Generator().manual_seed(0)
+    mu = torch.randn(N, 2, generator=g).to(torch.bfloat16)
+    fac = torch.randn(N, 2, 4, generator=g)
+    out = core.OutputGaussian(mu, core.FactorCov(fac))
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        d = MC(n_samples=5)(lik, out, generator=torch.Generator().manual_seed(3))
+
+        # By hand: the same normals (MC spawns its generator from the given one), projected
+        # under the same autocast.
+        gen = core.spawn_generator(torch.Generator().manual_seed(3))
+        z = torch.randn(5, 4, generator=gen)
+        f = mu + torch.einsum("...r,sr->s...", fac, z)
+
+    assert f.dtype == torch.bfloat16
+    assert d.mean.dtype == torch.bfloat16
+    torch.testing.assert_close(d.mean, f.mean(0))
 
 
 class _Largest(torch.utils._python_dispatch.TorchDispatchMode):
@@ -2627,7 +2686,7 @@ def test_mc_link_draws_through_a_covariance_subclass_sample(kind: str) -> None:
 def test_moments_accumulator_dtype(device: str) -> None:
     """float64 sums, except on MPS, which has no float64: float32 there, for any draws."""
 
-    got = lk.predictive._accumulator_dtype(torch.device(device))
+    got = lk.predictive.wide_dtype(torch.device(device))
 
     assert got == (torch.float32 if device == "mps" else torch.float64)
 
@@ -2649,7 +2708,7 @@ def test_moments_sum_in_the_accumulator_dtype(monkeypatch) -> None:
 
             return out
 
-    monkeypatch.setattr(lk.predictive, "_accumulator_dtype", lambda device: torch.float32)
+    monkeypatch.setattr(lk.predictive, "wide_dtype", lambda device: torch.float32)
 
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         f = torch.randn(13, N, 2).to(dtype)

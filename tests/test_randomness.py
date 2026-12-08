@@ -542,12 +542,11 @@ MODULES = (
 )
 
 
-@pytest.mark.parametrize("name", MODULES)
-def test_no_key_parameters_in_the_public_api(name) -> None:
-    module = importlib.import_module(name)
+def test_no_key_parameters_in_the_public_api() -> None:
     offenders = []
+    callables = [c for name in MODULES for c in _public_callables(importlib.import_module(name))]
 
-    for where, obj in _public_callables(module):
+    for where, obj in callables:
         try:
             sig = inspect.signature(obj)
         except (TypeError, ValueError):

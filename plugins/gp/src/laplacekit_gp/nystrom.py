@@ -39,10 +39,18 @@ from laplacekit.core import (
     stat_dtype,
     static,
 )
-from laplacekit_gp._gram import GramStat, ProjectedGram, check_event
-from laplacekit_gp._jacobian import choose_via, features, rows
+from laplacekit_gp._gram import GramStat, ProjectedGram, check_event, gram_requirements
+from laplacekit_gp._jacobian import choose_via, features, outputs, refuse_mapping, rows
 from laplacekit_gp._versions import check_versions
-from laplacekit_gp.points import Drawn, Fixed, Picked, Points, check_coords, point_count
+from laplacekit_gp.points import (
+    Fixed,
+    Picked,
+    Points,
+    check_coords,
+    pick_points,
+    picked_coords,
+    point_count,
+)
 
 __all__ = ["MAX_BASIS_ENTRIES", "ELLA", "NystromGP"]
 
@@ -312,18 +320,8 @@ class ELLA:
         Carlo Fisher. Points picked from the data refuse weights.
         """
 
-        # Every pass, declared up front: the rows need vjp and vmap, the Gram the output
-        # Hessian (and jvp when asked for), and a pick pass ignores weights.
-        picks = not isinstance(self.points, Drawn)
-
-        return Requirements(
-            vjp=True,
-            jvp=self.strategy == "forward-mode",
-            vmap=True,
-            needs_output_hessian=True,
-            additive_stat=not picks,
-            weights=not picks,
-        )
+        # Every pass, declared up front.
+        return gram_requirements(self.points, self.strategy)
 
     def plan(
         self, params: Params, ctx: FitContext, prior: PriorWithCovariance, /
@@ -362,10 +360,7 @@ class ELLA:
 
         iso = _check_prior(prior)
 
-        if isinstance(ctx.likelihood, Mapping):
-            raise StructureError(
-                "ELLA needs a model returning one tensor, but the likelihood is a mapping"
-            )
+        refuse_mapping(ctx, "ELLA")
 
         n_params = sum(v.numel() for v in params.values())
         event = ctx.caps.event_size
@@ -415,12 +410,7 @@ class ELLA:
 
             return chain(ProjectedGram(basis, strategy), then=done)
 
-        out = self.points.pick(params, ctx, basis_step)
-
-        if isinstance(out, Done):
-            raise TypeError(f"{self.points!r}.pick must hand its points to the next step")
-
-        return out
+        return pick_points(self.points, params, ctx, basis_step)
 
     def _check_reachable(self, n_rows: int) -> None:
         """`ValueError` when the points give fewer Jacobian rows than `rank`."""
@@ -455,22 +445,12 @@ class ELLA:
         """V = Rᵀ U Λ^{-1/2} from the picked rows, in the statistics' dtype."""
 
         inputs = as_pytree(picked.inputs)
-        f = ctx.model(params, inputs)
-
-        if not isinstance(f, Tensor):
-            raise StructureError(f"ELLA needs a model returning one tensor, got {type(f).__name__}")
-
+        f = outputs(ctx.model, params, inputs, "ELLA")
         m, e = f.shape[0], math.prod(f.shape[1:])
         k = e if self.outputs == "all" else 1
         _check_rows(m, k, n_params)
 
-        if self.outputs == "all":
-            coords = None
-        elif picked.coords is not None:
-            check_coords(picked.coords, e, repr(self))
-            coords = picked.coords.to(f.device)
-        else:
-            coords = (picked.u * e).floor().long().clamp(max=e - 1).to(f.device)
+        coords = None if self.outputs == "all" else picked_coords(picked, e, f.device, repr(self))
 
         r = rows(ctx.model, params, inputs, coords, torch.float64)
 

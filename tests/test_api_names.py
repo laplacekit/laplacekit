@@ -169,26 +169,31 @@ def tracked_files() -> list[Path]:
     return [ROOT / name for name in out.split("\0") if name]
 
 
-@pytest.mark.parametrize(("old", "new"), list(RENAMED.items()))
-def test_core_exports_the_new_name_only(old, new):
-    assert new in core.__all__ and hasattr(core, new)
-    assert old not in core.__all__ and not hasattr(core, old)
+def test_only_the_new_names_are_exported():
+    stale = []
 
+    for old, new in RENAMED.items():
+        if not (new in core.__all__ and hasattr(core, new)):
+            stale.append(f"core lacks {new}")
 
-@pytest.mark.parametrize(("old", "new"), list(RENAMED_IN_LK.items()))
-def test_lk_exports_the_new_name_only(old, new):
-    assert new in lk.__all__ and hasattr(lk, new)
-    assert old not in lk.__all__
+        if old in core.__all__ or hasattr(core, old):
+            stale.append(f"core still has {old} (now {new})")
 
+    for old, new in RENAMED_IN_LK.items():
+        if not (new in lk.__all__ and hasattr(lk, new)):
+            stale.append(f"lk lacks {new}")
 
-@pytest.mark.parametrize("old", GONE_FROM_LK)
-def test_lk_lacks_the_old_name(old):
-    assert not hasattr(lk, old)
+        if old in lk.__all__:
+            stale.append(f"lk still exports {old} (now {new})")
 
+    stale += [f"lk still has {old}" for old in GONE_FROM_LK if hasattr(lk, old)]
+    stale += [
+        f"core exposes the private {name}"
+        for name in PRIVATE
+        if name in core.__all__ or hasattr(core, name)
+    ]
 
-@pytest.mark.parametrize("name", PRIVATE)
-def test_core_keeps_the_name_private(name):
-    assert name not in core.__all__ and not hasattr(core, name)
+    assert not stale, "\n".join(stale)
 
 
 def test_curvature_methods_live_in_lk_curvature():

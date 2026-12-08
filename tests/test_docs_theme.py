@@ -1,5 +1,6 @@
 """The docs config: theme files, light and dark modes, navbar, and section sidebars."""
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -403,15 +404,23 @@ def test_docs_full_clears_the_freeze_then_renders():
 
 
 def test_docs_workflow_renders_the_freeze_and_deploys_it():
-    """CI never executes pages: it renders the committed freeze and uploads the site."""
+    """CI never executes pages: it points docs-release at the release, and the Worker serves it."""
 
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "docs.yml").read_text())
     (job,) = workflow["jobs"].values()
-    runs = [step.get("run") for step in job["steps"]]
-    deploy = [s for s in job["steps"] if str(s.get("uses", "")).startswith("cloudflare/wrangler")]
+    runs = "\n".join(step.get("run") or "" for step in job["steps"])
 
-    assert "make docs" in runs and "make docs-full" not in runs
-    assert len(deploy) == 1 and "pages deploy docs/_site" in deploy[0]["with"]["command"]
+    # Nothing renders or executes in the workflow; Workers Builds renders docs-release
+    # from the committed freeze.
+    for command in ("make docs", "quarto", "uv ", "python", "pytest"):
+        assert command not in runs, command
+
+    assert 'git push --force origin "$REF^{commit}:refs/heads/docs-release"' in runs
+
+    lines = (ROOT / "wrangler.jsonc").read_text().splitlines()
+    worker = json.loads("\n".join(line for line in lines if not line.lstrip().startswith("//")))
+
+    assert worker["assets"]["directory"] == "./docs/_site"
 
 
 def test_docs_workflow_deploys_releases_only():

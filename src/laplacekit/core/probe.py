@@ -21,6 +21,7 @@ from laplacekit.core.likelihoods import (
     HasEventAxes,
     HasOutputCheck,
     LikelihoodTree,
+    _leaf_likelihoods,
     can_sample,
     log_prob,
     sample,
@@ -63,22 +64,13 @@ def _check_outputs(lik: LikelihoodTree, f: PyTree) -> None:
     """
 
     if isinstance(lik, Mapping):
-        keys = sorted(lik)
-
-        if not isinstance(f, Mapping):
-            raise StructureError(
-                f"the likelihood is a mapping with keys {keys}, so the model must return a "
-                f"mapping of outputs with those keys; got {type(f).__name__}"
-            )
-
-        fm = cast(Mapping[str, PyTree], f)
-        missing = [k for k in keys if k not in fm]
-
-        if missing:
-            raise StructureError(
-                f"the likelihood has keys {missing} that the model's outputs lack; the "
-                f"outputs have keys {sorted(fm)}"
-            )
+        fm = _keyed_like(
+            lik,
+            f,
+            "the model must return a mapping of outputs with those keys",
+            "the model's outputs",
+            "the outputs",
+        )
 
         for k, sub in lik.items():
             _check_outputs(sub, fm[k])
@@ -95,6 +87,33 @@ def _check_outputs(lik: LikelihoodTree, f: PyTree) -> None:
             raise _wrong_outputs(lik, f, "check_outputs", e) from e
 
 
+def _keyed_like(
+    lik: Mapping[str, LikelihoodTree], tree: PyTree, must: str, owner: str, short: str
+) -> Mapping[str, PyTree]:
+    """`tree` as a mapping holding each key of the likelihood mapping `lik`.
+
+    Else `StructureError`: `must` says what `tree` must be, `owner` lacks the keys and
+    `short` names it again.
+    """
+
+    keys = sorted(lik)
+
+    if not isinstance(tree, Mapping):
+        raise StructureError(
+            f"the likelihood is a mapping with keys {keys}, so {must}; got {type(tree).__name__}"
+        )
+
+    tm = cast(Mapping[str, PyTree], tree)
+    missing = [k for k in keys if k not in tm]
+
+    if missing:
+        raise StructureError(
+            f"the likelihood has keys {missing} that {owner} lack; {short} have keys {sorted(tm)}"
+        )
+
+    return tm
+
+
 def _check_log_prob(lik: LikelihoodTree, f: PyTree, y: PyTree) -> None:
     """Run each leaf's `log_prob` on its outputs and targets.
 
@@ -106,23 +125,9 @@ def _check_log_prob(lik: LikelihoodTree, f: PyTree, y: PyTree) -> None:
     """
 
     if isinstance(lik, Mapping):
-        keys = sorted(lik)
-
-        if not isinstance(y, Mapping):
-            raise StructureError(
-                f"the likelihood is a mapping with keys {keys}, so the targets must be a "
-                f"mapping with those keys; got {type(y).__name__}"
-            )
-
-        ym = cast(Mapping[str, PyTree], y)
-        missing = [k for k in keys if k not in ym]
-
-        if missing:
-            raise StructureError(
-                f"the likelihood has keys {missing} that the targets lack; the targets have "
-                f"keys {sorted(ym)}"
-            )
-
+        ym = _keyed_like(
+            lik, y, "the targets must be a mapping with those keys", "the targets", "the targets"
+        )
         fm = cast(Mapping[str, PyTree], f)
 
         for k, sub in lik.items():
@@ -822,10 +827,7 @@ def _connectivity_root(
 
 
 def _can_sample_tree(lik: LikelihoodTree) -> bool:
-    if isinstance(lik, Mapping):
-        return all(_can_sample_tree(sub) for sub in lik.values())
-
-    return can_sample(lik)
+    return all(can_sample(leaf) for _, leaf in _leaf_likelihoods(lik))
 
 
 def _sample_tree(lik: LikelihoodTree, f: PyTree, g: torch.Generator) -> PyTree:

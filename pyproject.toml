@@ -66,6 +66,7 @@ dev = [
   "pyyaml>=6",
   "quartodoc>=0.9",
   "griffe<2",
+  "pytest-xdist>=3.8.0",
 ]
 # Cloudflare Pages' PR previews (`make docs-pages`): renders docs/_freeze/ without running
 # any page, so no torch or plugins, only Quarto and the reference builder.

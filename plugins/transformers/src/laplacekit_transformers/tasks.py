@@ -20,9 +20,8 @@ from laplacekit.core import (
     Inputs,
     Outputs,
     Params,
-    is_transformed,
 )
-from laplacekit_transformers.masks import attention_mask_4d
+from laplacekit_transformers.masks import attention_mask_4d, check_real_rows
 
 __all__ = [
     "CausalLM",
@@ -243,6 +242,17 @@ def sequence_regression(
     return _sequence(model, attention, "sequence_regression")
 
 
+def _labelled(raw: Mapping[str, Tensor], what: str, /) -> tuple[dict[str, Tensor], Tensor]:
+    """The inputs (every entry but `"labels"`) and the labels, after checking the keys."""
+
+    missing = [k for k in (*_INPUTS, "labels") if k not in raw]
+
+    if missing:
+        raise lk.StructureError(f"{what} needs {', '.join(missing)} in the batch")
+
+    return {k: v for k, v in raw.items() if k != "labels"}, raw["labels"]
+
+
 def prepare_sequence_classification(
     raw: Mapping[str, Tensor], generator: torch.Generator, /
 ) -> lk.Batch:
@@ -262,16 +272,9 @@ def prepare_sequence_classification(
     """
 
     del generator
-    missing = [k for k in (*_INPUTS, "labels") if k not in raw]
+    inputs, labels = _labelled(raw, "prepare_sequence_classification")
 
-    if missing:
-        raise lk.StructureError(
-            f"prepare_sequence_classification needs {', '.join(missing)} in the batch"
-        )
-
-    inputs = {k: v for k, v in raw.items() if k != "labels"}
-
-    return lk.Batch(inputs, raw["labels"])
+    return lk.Batch(inputs, labels)
 
 
 def prepare_sequence_regression(
@@ -294,14 +297,7 @@ def prepare_sequence_regression(
     """
 
     del generator
-    missing = [k for k in (*_INPUTS, "labels") if k not in raw]
-
-    if missing:
-        raise lk.StructureError(
-            f"prepare_sequence_regression needs {', '.join(missing)} in the batch"
-        )
-
-    labels = raw["labels"]
+    inputs, labels = _labelled(raw, "prepare_sequence_regression")
 
     if not labels.is_floating_point():
         raise lk.StructureError(
@@ -314,7 +310,6 @@ def prepare_sequence_regression(
             f"prepare_sequence_regression needs labels [N] or [N, m], got {tuple(labels.shape)}"
         )
 
-    inputs = {k: v for k, v in raw.items() if k != "labels"}
     targets = labels[:, None] if labels.ndim == 1 else labels
 
     return lk.Batch(inputs, targets)
@@ -366,18 +361,9 @@ def last_token(f: Outputs, inputs: Inputs, /) -> Tensor:
 
     real = _mapping(inputs, "last_token")["attention_mask"].bool()
 
-    # Under vmap the mask can't be read. `lk.predict` calls `select` on the whole batch
-    # first, so the check has run by then.
-    if not is_transformed(real):
-        empty = (~real.any(dim=1)).nonzero().flatten().tolist()
-
-        if empty:
-            rows = ", ".join(str(i) for i in empty)
-            noun = "row" if len(empty) == 1 else "rows"
-
-            raise lk.StructureError(
-                f"last_token needs a real token in every row; none in {noun} {rows}"
-            )
+    # Skipped under vmap. `lk.predict` calls `select` on the whole batch first, so the
+    # check has run by then.
+    check_real_rows(real, "last_token")
 
     positions = torch.arange(real.shape[1], device=real.device)
     last = torch.where(real, positions, 0).amax(dim=1)
