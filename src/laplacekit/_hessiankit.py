@@ -212,6 +212,7 @@ def run(
     blocks: Sequence[str],
     what: str,
     diagonal: bool = False,
+    create_graph: bool | None = None,
     kfac: Literal["expand", "reduce"] | None = None,
     output_mask: tuple[Tensor, tuple[int, ...]] | None = None,
     a_positions: Literal["all", "support"] = "all",
@@ -229,6 +230,9 @@ def run(
         blocks: Module paths of the layers.
         what: The method's name, put first in error messages.
         diagonal: Compute the exact GGN diagonal.
+        create_graph: Keep the results' graph. `None` keeps it when grad is enabled and
+            a parameter in `params` requires grad. A caller that closes over other
+            parameters in its model passes whether any of those requires grad too.
         kfac: Compute the Kronecker factors in this form, with one `G` for a grouped
             convolution, as Curvlinops 3.0.1 does. With `"expand"` (and no diagonal), a
             Linear or Conv2d layer may see k rows per example on dim 0, k as the probe
@@ -287,7 +291,10 @@ def run(
         extra["coherence"] = _Coherence()
 
     first = next(iter(own.values()))
-    graph = torch.is_grad_enabled() and any(p.requires_grad for p in own.values())
+    if create_graph is None:
+        create_graph = any(p.requires_grad for p in own.values())
+
+    graph = torch.is_grad_enabled() and create_graph
     mask, axes = (None, None) if output_mask is None else output_mask
 
     try:
@@ -484,7 +491,14 @@ def diag_factors(
         with torch.enable_grad():
             x = f if f.requires_grad else f.detach().requires_grad_()
             per = log_prob(lik, x, cast(Targets, targets), inputs)
-            (score,) = torch.autograd.grad(per.sum(), x, create_graph=f.requires_grad)
+
+            # A log-probability that doesn't read the outputs has a zero score.
+            if not per.requires_grad:
+                return hk.OutputFactors(torch.zeros_like(x).unsqueeze(0))
+
+            (score,) = torch.autograd.grad(
+                per.sum(), x, create_graph=f.requires_grad, materialize_grads=True
+            )
 
         return hk.OutputFactors(score.unsqueeze(0))
 
@@ -510,7 +524,8 @@ def diag_factors(
         h = hess.mv(e)
         # Any a > 0 gives the same product; this one balances the two halves. The largest
         # entry, unlike a norm, can't overflow or underflow when squared.
-        size = h.detach().abs().flatten(1).amax(1).clamp_min(torch.finfo(f.dtype).tiny)
+        size = h.detach().abs().reshape(f.shape[0], -1).amax(1)
+        size = size.clamp_min(torch.finfo(f.dtype).tiny)
         a = size.sqrt().reshape(-1, *[1] * (f.ndim - 1))
         vectors += [(a * e + h / a) / 2, (a * e - h / a) / 2]
 

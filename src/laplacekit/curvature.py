@@ -1032,9 +1032,11 @@ class _DiagSplit(_DiagSum):
             sums.update(self._autograd().update(part, p, batch, generator, c).sum)
 
         if hooked:
+            # The hooked blocks' diagonals depend on the other params too (D8).
+            graph = any(t.requires_grad for t in params.values())
             p, c = _restricted(params, ctx, hooked)
 
-            for b, v in self._hooked(p, c, batch, generator, hooked).items():
+            for b, v in self._hooked(p, c, batch, generator, hooked, graph).items():
                 sums[b] = stat.sum[b] + v.to(stat.weight.dtype)
 
         return SumStat(sums, stat.weight + w.sum())
@@ -1046,6 +1048,7 @@ class _DiagSplit(_DiagSum):
         batch: Batch,
         generator: torch.Generator,
         blocks: tuple[str, ...],
+        graph: bool,
     ) -> dict[str, Tensor]:
         """The batch's diagonal sums of `blocks` from hessiankit, in chunks of output entries.
 
@@ -1077,7 +1080,14 @@ class _DiagSplit(_DiagSum):
 
         while not state or start < state["event"]:
             res = _hessiankit.run(
-                ctx, params, batch, factors, blocks=blocks, what="DiagGGN", diagonal=True
+                ctx,
+                params,
+                batch,
+                factors,
+                blocks=blocks,
+                what="DiagGGN",
+                diagonal=True,
+                create_graph=graph,
             )
 
             for b in blocks:
@@ -1723,12 +1733,15 @@ def _loop_grads(
 
         with torch.enable_grad():
             per = log_prob(ctx.likelihood, ctx.model(p, xi), yi, inputs=xi, targets=ti)
-            grads = cast(
-                Sequence[Tensor | None],
-                torch.autograd.grad(
+
+        # A log-probability that doesn't read the params has zero gradients.
+        if not per.requires_grad:
+            grads: Sequence[Tensor | None] = [None] * len(names)
+        else:
+            with torch.enable_grad():
+                grads = torch.autograd.grad(
                     per.sum(), [p[k] for k in names], create_graph=keep, allow_unused=True
-                ),
-            )
+                )
 
         g = {
             k: (torch.zeros_like(p[k]) if gk is None else gk)

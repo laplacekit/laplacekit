@@ -2766,6 +2766,124 @@ def test_hooked_diag_is_differentiable_by_hand():
         torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
 
 
+class _Scaled(nn.Module):
+    """`s * lin(x)`: the Linear's diagonal depends on the scalar `s`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+        self.s = nn.Parameter(torch.tensor(1.5))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.s * self.lin(x)
+
+
+def test_hooked_diag_is_differentiable_in_a_param_of_another_block(hk_blocks):
+    """D8: the hooked block's diagonal keeps its graph to a fitted param outside the
+    block, even when the block's own params don't require grad."""
+
+    torch.manual_seed(0)
+    model = _Scaled().double().eval()
+    lik = Categorical()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grad_in_s(method):
+        p = dict(params)
+        p["s"] = params["s"].clone().requires_grad_()
+        stat = fold(method, p, ctx, bs)
+
+        return torch.autograd.grad(stat.sum["lin"].sum(), p["s"])[0]
+
+    got = grad_in_s(DiagGGN())
+
+    assert ("lin",) in hk_blocks
+    torch.testing.assert_close(got, grad_in_s(_autograd({})), rtol=1e-9, atol=1e-12)
+
+
+class _Squeezed(nn.Module):
+    """A Linear to one output, squeezed: the outputs are `[N]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x).squeeze(-1)
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+def test_hooked_diag_on_outputs_of_one_entry_per_example(opts, hk_blocks):
+    torch.manual_seed(0)
+    model = _Squeezed().double().eval()
+    lik = lk.replace(Gaussian(), sigma=torch.tensor(0.5, dtype=torch.float64))
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randn(12, dtype=torch.float64)
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(**opts)
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert ("lin",) in hk_blocks
+    _assert_same_diag(got, want)
+
+
+def test_hooked_empirical_diag_of_a_batch_whose_log_prob_skips_the_outputs(hk_blocks):
+    """A `from_log_prob` callback that skips the outputs on a batch has a zero score
+    there, as on the autograd path."""
+
+    from laplacekit.likelihoods import from_log_prob
+
+    def lp(f: Tensor, y: Tensor) -> Tensor:
+        return (f * y).sum(-1) if bool(y.any()) else y.sum(-1)
+
+    lik = from_log_prob(lp)
+    model, _, x, _ = _hooked_net("mlp")
+    y = torch.randn(12, 3, dtype=torch.float64)
+    y[8:] = 0
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(fisher="empirical")
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd({"fisher": "empirical"}).finalize(
+        fold(_autograd({"fisher": "empirical"}), params, ctx, bs)
+    )
+
+    assert hk_blocks
+    _assert_same_diag(got, want)
+
+
+class _Unsqueezed(nn.Module):
+    """A Linear on `[1, N, D]`: its dim 0 is fixed at 1, whatever the batch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x.unsqueeze(0)).squeeze(0)
+
+
+def test_hooked_diag_probed_on_one_example_refuses_a_fixed_dim_0():
+    """A one-example probe can't tell `[1, N, D]` from `[N, 1, D]`. On a larger batch,
+    hessiankit sees 1 row for N examples and the fit raises, naming the layer."""
+
+    torch.manual_seed(0)
+    model = _Unsqueezed().double().eval()
+    lik = Categorical()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x[:1], y[:1])
+
+    with pytest.raises(lk.CapabilityError, match=r"DiagGGN: lin"):
+        fold(DiagGGN(), params, ctx, _split(x, y))
+
+
 def _masked_seq():
     model, _, x, y = _hooked_net("seq")
     y = y.clone()
