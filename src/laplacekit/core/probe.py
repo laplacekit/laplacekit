@@ -246,16 +246,25 @@ _HOOKED: Final = (
 
 
 def _hookable(m: nn.Module) -> bool:
-    """Whether the probe hooks `m`: a `_HOOKED` type, and a BatchNorm only on running statistics.
+    """Whether the probe hooks `m`.
 
-    A BatchNorm in training mode, or without running statistics, normalizes with the
+    A Linear or Conv2d, subclasses included. Of the other `_HOOKED` types, only the exact
+    type: a subclass may reshape its input before the layer's own forward (a LayerNorm
+    over the channels of `[N, C, H, W]`), and outside `torch.nn` it couldn't be saved. A
+    BatchNorm only in eval mode with running statistics: otherwise it normalizes with the
     batch's statistics, which couple the examples.
     """
+
+    if isinstance(m, nn.Linear | nn.Conv2d):
+        return True
+
+    if type(m) not in _HOOKED:
+        return False
 
     if isinstance(m, _BATCH_NORMS):
         return not m.training and m.running_mean is not None
 
-    return isinstance(m, _HOOKED)
+    return True
 
 
 def _layer_positions(m: nn.Module, x: Tensor, out: object) -> int | None:

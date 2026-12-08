@@ -2688,6 +2688,33 @@ def test_hooked_diag_routes_by_probe(hk_blocks):
         assert hk_blocks == []
 
 
+class _LayerNorm2d(nn.LayerNorm):
+    """A LayerNorm over the channels of `[N, C, H, W]`, as torchvision's ConvNeXt has."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return super().forward(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+def test_hooked_diag_sends_a_norm_subclass_to_autograd(hk_blocks):
+    """Only the exact new layer types are hooked; a subclass takes the autograd path."""
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Conv2d(2, 4, 3), _LayerNorm2d(4), nn.Flatten(), nn.Linear(16, 3))
+    model = model.double().eval()
+    lik, x = Categorical(), torch.randn(12, 2, 4, 4, dtype=torch.float64)
+    y = torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    assert ctx.caps.hooked == {"0", "3"}
+
+    got = DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs))
+    want = _autograd({}).finalize(fold(_autograd({}), params, ctx, bs))
+
+    assert set(hk_blocks) == {("0", "3")}
+    _assert_same_diag(got, want)
+
+
 def test_hooked_diag_skips_tied_and_partial_blocks():
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 3))

@@ -259,9 +259,10 @@ class Capabilities:
         vmap: `torch.func.vmap` works.
         hooked_types: Module type of each hooked module whose forward hook fired in the
             probe. The probe hooks `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, `nn.LayerNorm`,
-            `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d`, and their
-            subclasses. It skips a BatchNorm in training mode or without running
-            statistics, since the batch's statistics couple the examples.
+            `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d`. It hooks
+            subclasses of `nn.Linear` and `nn.Conv2d` too, but not of the others. It skips
+            a BatchNorm in training mode or without running statistics, since the batch's
+            statistics couple the examples.
         hooked_calls: Number of forward calls of each module in `hooked_types`. A layer
             used twice (shared weights) has 2.
         hooked_ndim: Number of dims of the first input of each module in `hooked_types`,
