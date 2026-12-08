@@ -385,6 +385,13 @@ def _refused_contexts():
     tied_params = {k: v.detach() for k, v in tied_params.items()}
     tied_caps = probe(tied_fn, lk.Categorical(), Batch(x, torch.zeros(4, dtype=torch.long)))
 
+    # A norm layer is hooked (for DiagGGN) but has no Kronecker factors.
+    normed = nn.Sequential(nn.Linear(3, 4), nn.LayerNorm(4), nn.Tanh(), nn.Linear(4, 3))
+    normed = normed.double().eval()
+    normed_fn = ModelFn.from_module(normed)
+    normed_params = {k: v.detach() for k, v in normed.named_parameters()}
+    normed_caps = probe(normed_fn, lk.Categorical(), Batch(x, torch.zeros(4, dtype=torch.long)))
+
     return [
         (params, dataclasses.replace(ctx, likelihood=_Other())),
         (params, dataclasses.replace(ctx, caps=unhooked)),
@@ -393,10 +400,14 @@ def _refused_contexts():
             tied_params,
             FitContext(tied_fn, lk.Categorical(), Layout.by_module(tied_params), tied_caps),
         ),
+        (
+            normed_params,
+            FitContext(normed_fn, lk.Categorical(), Layout.by_module(normed_params), normed_caps),
+        ),
     ]
 
 
-@pytest.mark.parametrize("case", range(4), ids=["likelihood", "unhooked", "empty", "tied"])
+@pytest.mark.parametrize("case", range(5), ids=["likelihood", "unhooked", "empty", "tied", "norm"])
 def test_refusals_mirror_kfac(case):
     params, ctx = _refused_contexts()[case]
 
