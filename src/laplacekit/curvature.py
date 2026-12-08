@@ -55,6 +55,7 @@ from laplacekit.core import (
     pytree,
     replace,
     sample,
+    spawn_generator,
     static,
     tree_map,
 )
@@ -77,8 +78,8 @@ __all__ = [
 
 DENSE_MAX_PARAMS = 4096
 
-# Draws for the sampled diagonal `default` picks above `MAX_DENSE_EVENT`. Each draw squares
-# one batch-summed gradient, so a single draw is very noisy.
+# Draws for the sampled diagonal `default` picks above `MAX_DENSE_EVENT`. Off hessiankit's
+# layers, each draw squares one batch-summed gradient, so a single draw is very noisy.
 _LARGE_EVENT_MC_SAMPLES = 32
 
 # Bytes of output factors per hessiankit run of the diagonal, as hessiankit's own bound on
@@ -979,31 +980,45 @@ def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
 
 @pytree
 class _DiagSplit(_DiagSum):
-    r"""The exact (or observed, or empirical) GGN diagonal, through hessiankit where it can.
+    r"""The GGN diagonal (exact, observed, empirical or MC), through hessiankit where it can.
 
     The blocks `_hooked_blocks` picks go to hessiankit, which backpropagates each output
     factor through the whole batch once and squares the per-example gradients of each
-    layer from its inputs and output gradients. The other blocks take the per-example
-    autograd path (`_DiagJacobian`, or `_DiagEmpirical`). Both give the same numbers.
+    layer from its inputs and output gradients. The other blocks take the autograd path
+    (`_DiagJacobian`, `_DiagEmpirical` or `_DiagSampled`), first. Except for `"mc"`, both
+    give the same numbers.
+
+    With `"mc"`, the hooked blocks square per-example scores at drawn targets, and the
+    other blocks the batch-summed score (`_DiagSampled`). The two have the same mean.
+    The hooked draws come from one generator per batch, spawned from the batch's
+    (`spawn_generator`) after the other blocks' draws: draw $s$ is the $s$-th call of
+    `sample` with it, on the batch's outputs. The params are detached, as
+    `_DiagSampled` detaches them.
 
     The output factors of a batch take $K N E$ numbers for $K$ factors per output entry,
-    $N$ examples and $E$ entries per example, so hessiankit runs on chunks of entries
-    whose factors fit in `chunk_bytes`, and the chunks' sums add up.
+    $N$ examples and $E$ entries per example ($S N E$ for $S$ draws with `"mc"`), so
+    hessiankit runs on chunks of entries (or draws) whose factors fit in `chunk_bytes`,
+    and the chunks' sums add up.
 
     Args:
-        fisher: `"exact"` or `"empirical"`.
+        fisher: `"exact"`, `"mc"` or `"empirical"`.
         observed: The observed Hessian at the targets, with `"exact"`.
+        mc_samples: Draws $S$ per batch, with `"mc"`.
         chunk_bytes: Upper bound on the bytes of output factors per hessiankit run,
-            except that a run always takes one output entry.
+            except that a run always takes one output entry (or draw).
     """
 
-    fisher: Literal["exact", "empirical"] = static(default="exact")
+    fisher: Literal["exact", "mc", "empirical"] = static(default="exact")
     observed: bool = static(default=False)
+    mc_samples: int = static(default=1)
     chunk_bytes: int = static(default=_DIAG_CHUNK_BYTES)
 
-    def _autograd(self) -> "_DiagJacobian | _DiagEmpirical":
+    def _autograd(self) -> "_DiagJacobian | _DiagEmpirical | _DiagSampled":
         if self.fisher == "empirical":
             return _DiagEmpirical()
+
+        if self.fisher == "mc":
+            return _DiagSampled(mc_samples=self.mc_samples)
 
         return _DiagJacobian(output_hessian="observed" if self.observed else "exact")
 
@@ -1052,6 +1067,12 @@ class _DiagSplit(_DiagSum):
             graph = any(t.requires_grad for t in params.values())
             p, c = _restricted(params, ctx, hooked)
 
+            if self.fisher == "mc":
+                p = {k: v.detach() for k, v in p.items()}
+                first = next(iter(p.values()))
+                generator = spawn_generator(generator, device=first.device)
+                graph = False
+
             for b, v in self._hooked(p, c, batch, generator, hooked, graph).items():
                 sums[b] = stat.sum[b] + v.to(stat.weight.dtype)
 
@@ -1068,8 +1089,8 @@ class _DiagSplit(_DiagSum):
     ) -> dict[str, Tensor]:
         """The batch's diagonal sums of `blocks` from hessiankit, in chunks of output entries.
 
-        Each run takes as many entries as keep its factors within `chunk_bytes`, at least
-        one. The first run learns the output's size.
+        Each run takes as many entries (draws, with `"mc"`) as keep its factors within
+        `chunk_bytes`, at least one. The first run learns the output's size.
         """
 
         per_entry = 2 if self.observed else 1
@@ -1078,7 +1099,7 @@ class _DiagSplit(_DiagSum):
         sums: dict[str, Tensor] = {}
 
         def factors(f: Tensor) -> Any:
-            event = 1 if self.fisher == "empirical" else f[0].numel()
+            event = {"empirical": 1, "mc": self.mc_samples}.get(self.fisher, f[0].numel())
             size = per_entry * f.numel() * f.element_size()
             step = state.setdefault("step", max(1, self.chunk_bytes // size))
             state["event"] = event
@@ -1092,6 +1113,7 @@ class _DiagSplit(_DiagSum):
                 inputs=batch.inputs,
                 targets=batch.targets,
                 entries=range(start, min(start + step, event)),
+                mc_samples=self.mc_samples,
             )
 
         while not state or start < state["event"]:
@@ -1208,32 +1230,35 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
       $E$ VJPs per example (needs vjp and vmap), which form the per-example gradients: a
       batch of $N$ examples costs about $N E$ backward passes of one example. That is far
       slower on a large network.
-    - `"mc"`: the Monte Carlo Fisher from plain backward passes: for each of the
-      $S$ draws $\tilde{y}_n \sim p(y \mid f_n)$, one backward of
-      $\sum_n \sqrt{w_n} \log p(\tilde{y}_n \mid f_n)$, squared. Needs nothing from the
-      model, so it works on any model (a language model with fused attention, say).
+    - `"mc"`: the Monte Carlo Fisher, from $S$ draws $\tilde{y}_{ns} \sim p(y \mid f_n)$.
+      On an `nn.Linear` or `nn.Conv2d` block, hessiankit squares the per-example score
+      gradients $g_{ns} = \nabla_\theta \log p(\tilde{y}_{ns} \mid f_n)$ and the batch
+      adds $\sum_n w_n \frac{1}{S} \sum_s g_{ns}^{\odot 2}$, at one backward pass of the
+      whole batch per draw. Every other block takes one plain backward of
+      $\sum_n \sqrt{w_n} \log p(\tilde{y}_{ns} \mid f_n)$ per draw and squares it. That
+      needs nothing from the model, so it works on any model (a language model with fused
+      attention, say), but the cross terms between examples make it noisier. Both have
+      the MC Fisher diagonal as their mean. No gradient flows back to the params.
     - `"empirical"`: the squared per-example gradients at the batch's targets.
 
     `observed=True` takes the Hessian of $-\log p(y \mid f)$ at the batch's targets
     instead of the Fisher, which can be indefinite (a heteroscedastic Gaussian).
 
-    With `"exact"`, `"empirical"` and `observed=True`, the probe decides before any data
-    which blocks go to hessiankit (`Capabilities.hooked_types` and the other `hooked_*`
-    fields): a Linear or Conv2d called once per forward, on one row per example, with its
-    weight in the subset and no tied or unreached tensor. Both paths give the same numbers.
-    When some fitted layer never ran on the probe's examples, the model routes examples
-    (experts), and every block takes the autograd path. A weight also used outside its
-    layer's call is caught only during the fit, and raises `CapabilityError`. hessiankit
-    takes row $n$ of a hooked layer's input to be example $n$ of the output, and nothing
-    checks it. A model that reorders the examples before such a layer, as in
-    `lin(x.flip(0)).flip(0)`, still gets the right diagonal without weights. With
-    `Batch.weights`, each row gets the weight of the example at its
-    index, the wrong one. Put the model in eval mode first: hessiankit warns
-    about a module in training mode, with a `UserWarning`
-    (`hessiankit.HessiankitWarning`). To silence it, use
-    `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
-    `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after
-    `import hessiankit`. `"mc"` never uses hessiankit.
+    The probe decides before any data which blocks go to hessiankit
+    (`Capabilities.hooked_types` and the other `hooked_*` fields): a Linear or Conv2d called
+    once per forward, on one row per example, with its weight in the subset and no tied or
+    unreached tensor. Except with `"mc"`, both paths give the same numbers. When some fitted
+    layer never ran on the probe's examples, the model routes examples (experts), and every
+    block takes the autograd path. A weight also used outside its layer's call is caught
+    only during the fit, and raises `CapabilityError`. hessiankit takes row $n$ of a hooked
+    layer's input to be example $n$ of the output, and nothing checks it. A model that
+    reorders the examples before such a layer, as in `lin(x.flip(0)).flip(0)`, still gets
+    the right diagonal without weights. With `Batch.weights`, each row gets the weight of
+    the example at its index, the wrong one. Put the model in eval mode first: hessiankit
+    warns about a module in training mode, with a `UserWarning`
+    (`hessiankit.HessiankitWarning`). To silence it, use `warnings.filterwarnings("ignore",
+    message="the model is in training mode")`, or `warnings.simplefilter("ignore",
+    hessiankit.HessiankitWarning)` after `import hessiankit`.
 
     Args:
         fisher: Which Fisher, `"exact"`, `"mc"` or `"empirical"`.
@@ -1255,10 +1280,9 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
         _check_mc(self, self.fisher, self.mc_samples)
 
     def _impl(self) -> Any:
-        if self.fisher == "mc":
-            return _DiagSampled(mc_samples=self.mc_samples or 1)
-
-        return _DiagSplit(fisher=self.fisher, observed=self.observed)
+        return _DiagSplit(
+            fisher=self.fisher, observed=self.observed, mc_samples=self.mc_samples or 1
+        )
 
 
 @pytree
@@ -1857,8 +1881,8 @@ def default(
     tokens times vocabulary, or pixels times classes) get only sampled methods:
     `KFAC(fisher="mc")` where KFAC fits, else `DenseGGN(fisher="mc")` for blocks of at
     most `DENSE_MAX_PARAMS` parameters, else `DiagGGN(fisher="mc", mc_samples=32)`. None of
-    them needs vjp or vmap. The sampled diagonal squares one batch-summed gradient per
-    draw, so a single draw is very noisy; it takes 32.
+    them needs vjp or vmap. Off hessiankit's layers, the sampled diagonal squares one
+    batch-summed gradient per draw, so a single draw is very noisy; it takes 32.
 
     KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
     a parameter the outputs don't depend on, from `caps.connected`, a layer that runs more

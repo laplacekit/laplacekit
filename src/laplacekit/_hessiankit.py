@@ -2,7 +2,7 @@
 
 `run` computes per-batch curvature sums for hooked layers with `hk.compute`.
 `kfac_factors` builds the output factors of a built-in likelihood for KFAC, and
-`diag_factors` those of any likelihood for the exact GGN diagonal. hessiankit's errors
+`diag_factors` those of any likelihood for the GGN diagonal, exact or sampled. hessiankit's errors
 become laplacekit's: a model it can't handle is a `CapabilityError`, factors or masks
 that don't fit the outputs are a `StructureError`.
 """
@@ -10,6 +10,7 @@ that don't fit the outputs are a `StructureError`.
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import EllipsisType
 from typing import ClassVar, Literal, cast
 
 import hessiankit as hk
@@ -31,6 +32,7 @@ from laplacekit.core import (
     log_prob,
     observed_output_hessian,
     output_hessian,
+    sample,
     stat_dtype,
 )
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
@@ -441,12 +443,13 @@ def diag_factors(
     lik: Likelihood,
     f: Tensor,
     *,
-    fisher: Literal["exact", "empirical"],
+    fisher: Literal["exact", "mc", "empirical"],
     observed: bool,
     generator: torch.Generator | None,
     inputs: Inputs,
     targets: Targets | None,
     entries: range,
+    mc_samples: int = 1,
 ) -> hk.OutputFactors:
     r"""Output factors for the diagonal GGN, for some entries of an example's output.
 
@@ -461,22 +464,29 @@ def diag_factors(
     with $a = \lVert H e_c \rVert_\infty^{1/2}$ per example, which keeps both halves of the same
     size. No eigendecomposition is needed, so the factors stay differentiable when $H$ has
     repeated eigenvalues. With `"empirical"` there is one factor, the score
-    $\nabla_f \log p(y \mid f)$, and `entries` is not read. Each applies the likelihood's
-    masks, as `output_hessian` and `log_prob` do, so masked positions get zero factors.
+    $\nabla_f \log p(y \mid f)$, and `entries` is not read. With `"mc"`, `entries` are
+    draws: each calls `sample` once with `generator`, in order, and its factor is the score
+    at the drawn targets over $\sqrt{S}$, so the squares average over the $S$ draws. Each
+    applies the likelihood's masks, as `output_hessian` and `log_prob` do, so masked
+    positions get zero factors.
 
     Args:
         lik: The likelihood.
         f: The outputs.
-        fisher: The closed-form Fisher, or the score at the targets.
+        fisher: The closed-form Fisher, MC draws, or the score at the targets.
         observed: Use the observed Hessian at the targets. Needs `fisher="exact"`.
-        generator: Passed to `output_hessian`; the closed form draws nothing.
+        generator: The draws' generator for `"mc"`; passed to `output_hessian` otherwise,
+            where the closed form draws nothing.
         inputs: The batch's inputs, for the likelihood's mask.
-        targets: The batch's targets. Needed by `observed` and `"empirical"`.
-        entries: The entries to give factors for, within `range(f[0].numel())`.
+        targets: The batch's targets. Needed by `observed` and `"empirical"`; with
+            `"mc"`, only for the likelihood's target mask.
+        entries: The entries to give factors for, within `range(f[0].numel())`, or the
+            draws, within `range(mc_samples)`.
+        mc_samples: The draws $S$ in all, for `"mc"`.
 
     Returns:
         The factors, `[K, *f.shape]`: one per entry with `"exact"`, two with `observed`,
-        and one in all with `"empirical"`.
+        one per draw with `"mc"`, and one in all with `"empirical"`.
 
     Raises:
         CapabilityError: `observed` or `"empirical"` without targets.
@@ -488,19 +498,18 @@ def diag_factors(
             raise CapabilityError(f"{what} needs targets, but the batch has none")
 
     if fisher == "empirical":
-        with torch.enable_grad():
-            x = f if f.requires_grad else f.detach().requires_grad_()
-            per = log_prob(lik, x, cast(Targets, targets), inputs)
-
-            # A log-probability that doesn't read the outputs has a zero score.
-            if not per.requires_grad:
-                return hk.OutputFactors(torch.zeros_like(x).unsqueeze(0))
-
-            (score,) = torch.autograd.grad(
-                per.sum(), x, create_graph=f.requires_grad, materialize_grads=True
-            )
+        score = _score(lik, f, cast(Targets, targets), inputs)
 
         return hk.OutputFactors(score.unsqueeze(0))
+
+    if fisher == "mc":
+        scores = []
+
+        for _ in entries:
+            drawn = sample(lik, f.detach(), generator=generator)
+            scores.append(_score(lik, f, drawn, inputs, targets=targets))
+
+        return hk.OutputFactors(torch.stack(scores) / mc_samples**0.5)
 
     if observed:
         hess = observed_output_hessian(lik, f, cast(Targets, targets), inputs=inputs)
@@ -538,3 +547,30 @@ def diag_factors(
     signs[1::2] = -1
 
     return hk.OutputFactors(v, signs)
+
+
+def _score(
+    lik: Likelihood,
+    f: Tensor,
+    y: Targets,
+    inputs: Inputs,
+    targets: Targets | None | EllipsisType = ...,
+) -> Tensor:
+    r"""$\nabla_f \log p(y \mid f)$ by autograd, with a graph when f has one.
+
+    `targets` is `log_prob`'s: the batch's targets when `y` was drawn.
+    """
+
+    with torch.enable_grad():
+        x = f if f.requires_grad else f.detach().requires_grad_()
+        per = log_prob(lik, x, y, inputs, targets=targets)
+
+        # A log-probability that doesn't read the outputs has a zero score.
+        if not per.requires_grad:
+            return torch.zeros_like(x)
+
+        (score,) = torch.autograd.grad(
+            per.sum(), x, create_graph=f.requires_grad, materialize_grads=True
+        )
+
+    return score
