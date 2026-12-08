@@ -196,7 +196,7 @@ print("entries:", sum(v.numel() for v in post.mean.values()))
 #
 # A subset gets two things.
 # `model` is the `ModelFn`, and its `module` is the `nn.Module` when there is one.
-# `caps` is what the probe recorded: besides `module_order`, it has `hooked`, the `Linear` and `Conv2d` modules whose forward hooks fire (the ones KFAC can reach), `tied`, the names of tied weights, and `connected` and `informed`, the parameters the log-likelihood depends on.
+# `caps` is what the probe recorded: besides `module_order`, it has `hooked`, the `Linear`, `Conv1d`, `Conv2d` and norm-layer modules whose forward hooks fire (KFAC reaches all but the norm layers), `tied`, the names of tied weights, and `connected` and `informed`, the parameters the log-likelihood depends on.
 # A subset should decide from these, never from the module's class or its attribute names.
 # That way, it works on models it has never seen.
 #

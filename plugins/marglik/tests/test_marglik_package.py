@@ -16,7 +16,7 @@ def test_entry_point_loads_the_plugin_record():
     ]
 
     assert ep.load() is lk.marglik.plugin
-    assert ep.load() == lk.Plugin(supports=">=1.0,<2")
+    assert ep.load() == lk.Plugin(supports=">=1.4,<2")
 
 
 def test_alias_is_the_module():

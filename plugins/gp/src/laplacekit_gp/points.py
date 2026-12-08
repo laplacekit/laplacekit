@@ -30,6 +30,7 @@ from laplacekit.core import (
     static,
     tree_leaves,
     tree_map,
+    wide_dtype,
 )
 from laplacekit.function_space import is_shared
 
@@ -58,7 +59,8 @@ class Picked:
 
     Args:
         inputs: The $m$ points, along the leading axis.
-        u: Uniform draws in $[0, 1)$, `[m]` float64. Methods that draw an output
+        u: Uniform draws in $[0, 1)$, `[m]`, float64 (float32 on a device without
+            float64, such as MPS). Methods that draw an output
             coordinate per point use them.
         coords: Output coordinates, `[m]` int64, used in place of `u`. Only `fixed` sets
             them.
@@ -142,17 +144,31 @@ def _draw_seed(generator: torch.Generator | None) -> int:
     return spawn_generator(generator).initial_seed()
 
 
+def _draw_dtype(draw: torch.device, out: torch.device, /) -> torch.dtype:
+    """The dtype of draws made on `draw` and moved to `out`: both devices must hold it.
+
+    The rule of `fs.SubsetOfData`'s priorities: float64, or float32 when either device has
+    no float64 (MPS).
+    """
+
+    if torch.float32 in (wide_dtype(draw), wide_dtype(out)):
+        return torch.float32
+
+    return torch.float64
+
+
 def _draws(generator: torch.Generator, n: int, device: torch.device) -> tuple[Tensor, Tensor]:
     """Draw priorities and uniforms for a batch of `n` examples from its generator.
 
     The generator draws the priorities first, then `u`. The priorities are the ones
-    `fs.SubsetOfData` draws. The fit seeds each batch's generator with the rank under
-    `torch.distributed`, so ranks with equal shards draw differently.
+    `fs.SubsetOfData` draws, in the same dtype. The fit seeds each batch's generator with
+    the rank under `torch.distributed`, so ranks with equal shards draw differently.
     """
 
     g = generator
-    priority = torch.rand(n, generator=g, dtype=torch.float64, device=g.device)
-    u = torch.rand(n, generator=g, dtype=torch.float64, device=g.device)
+    dtype = _draw_dtype(g.device, device)
+    priority = torch.rand(n, generator=g, dtype=dtype, device=g.device)
+    u = torch.rand(n, generator=g, dtype=dtype, device=g.device)
 
     return priority.to(device), u.to(device)
 
@@ -306,7 +322,7 @@ class Fixed:
         m = _size(self.inputs) or 0
         device = _device(params)
         gen = torch.Generator().manual_seed(self._seed)
-        u = torch.rand(m, generator=gen, dtype=torch.float64).to(device)
+        u = torch.rand(m, generator=gen, dtype=wide_dtype(device)).to(device)
         seen = torch.zeros((), dtype=torch.int64, device=device)
 
         return then(Picked(self.inputs, u, self.coords, seen))
@@ -671,7 +687,7 @@ def _no_pass(
 
     device = _device(params)
     m = inputs.shape[0]
-    u = torch.rand(m, generator=generator, dtype=torch.float64).to(device)
+    u = torch.rand(m, generator=generator, dtype=wide_dtype(device)).to(device)
     seen = torch.zeros((), dtype=torch.int64, device=device)
 
     return then(Picked(inputs.to(device), u, None, seen))

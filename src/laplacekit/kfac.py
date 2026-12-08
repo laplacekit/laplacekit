@@ -1,8 +1,8 @@
 r"""KFAC and EKFAC on hessiankit.
 
-hessiankit computes the Kronecker factors of each Linear and Conv2d layer per batch, with
-hooks on the layers and the gradients from autograd. They are per-batch sums, which add
-across batches. `finalize` returns a `KronEigenbasis` per block.
+hessiankit computes the Kronecker factors of each Linear, Conv1d and Conv2d layer per
+batch, with hooks on the layers and the gradients from autograd. They are per-batch sums,
+which add across batches. `finalize` returns a `KronEigenbasis` per block.
 
 By default the factors are those of Curvlinops 3.0.1 (KFAC-expand, every position in the
 input factor, one gradient factor for a grouped convolution), so the numbers are those of
@@ -241,6 +241,28 @@ def _unhookable(
     return None
 
 
+_LAYERS = (nn.Linear, nn.Conv1d, nn.Conv2d)
+
+
+def _unfactored(blocks: Iterable[str], caps: Capabilities) -> str | None:
+    """Why KFAC can't cover one of the hooked layers `blocks`, by its type, or None.
+
+    The probe also hooks norm layers, for `DiagGGN`; KFAC has no factors for them.
+    """
+
+    for b in blocks:
+        kind = caps.hooked_types.get(b)
+
+        if kind is not None and not issubclass(kind, _LAYERS):
+            return (
+                f"KFAC has no Kronecker factors for {kind.__name__} layer {b!r}, only for "
+                "Linear, Conv1d and Conv2d. Use DiagGGN or DenseGGN on it (a per-block "
+                "hessian_approx), or leave it out of the subset"
+            )
+
+    return None
+
+
 def _aliased(names: Iterable[str], tied: Mapping[str, tuple[str, ...]]) -> str | None:
     """Why KFAC can't cover `names` because one is a tied tensor, or None."""
 
@@ -407,7 +429,7 @@ def _batch_weight(batch: Batch, like: Tensor) -> Tensor:
 
 @pytree
 class KFAC:
-    r"""Kronecker-factored GGN per Linear / Conv2d layer, computed by hessiankit.
+    r"""Kronecker-factored GGN per Linear, Conv1d or Conv2d layer, computed by hessiankit.
 
     Per layer, the per-example average curvature is approximated by $G \otimes A$, on the
     weight and bias folded into one matrix (row-major, as in `KronEigenbasis`):
@@ -423,7 +445,9 @@ class KFAC:
     $\nabla_f \log p(y \mid f)$ at a target $y$ drawn from the model or at the batch's own
     target. $w_n$ is the example's weight (`Batch.weights`, 1 without them) and
     $W = \sum_n w_n$. A grouped convolution gets one $G$ and an $A$ averaged over its
-    groups. A Conv2d's patches are padded as the layer pads them (`padding_mode`).
+    groups. A convolution's patches are padded as the layer pads them (`padding_mode`).
+    Norm layers have no Kronecker factors: KFAC refuses them, and `DiagGGN` or `DenseGGN`
+    takes them.
 
     The class axis can be anywhere (`Categorical(class_dim=1)` for logits
     `[N, C, H, W]`). A weight of $k$ counts the example $k$ times.
@@ -552,7 +576,8 @@ class KFAC:
                 rows per example.
 
         Returns:
-            True unless the likelihood, a tied tensor, an unreached parameter, a layer
+            True unless the likelihood, a hooked layer of another type than Linear, Conv1d
+            or Conv2d (a norm layer), a tied tensor, an unreached parameter, a layer
             hessiankit can't hook or a layer a mask can't reach rules KFAC out. `init`
             also refuses several rows per example with `form="reduce"`.
         """
@@ -568,7 +593,8 @@ class KFAC:
         blocks = {_block(n) for n in names}
 
         return (
-            _aliased(names, caps.tied) is None
+            _unfactored(blocks, caps) is None
+            and _aliased(names, caps.tied) is None
             and _unreached(names, caps.connected) is None
             and _mismatched(likelihood, blocks, caps) is None
             and _unhookable(likelihood, blocks, caps) is None
@@ -576,15 +602,15 @@ class KFAC:
 
     @property
     def requires(self) -> Requirements:
-        """Needs hooks on `nn.Linear` and `nn.Conv2d`.
+        """Needs hooks on `nn.Linear`, `nn.Conv1d` and `nn.Conv2d`.
 
         With `"empirical"`, also targets and a likelihood without late hyperparameters.
         """
 
         if self.fisher == "empirical":
-            return Requirements(hooks=(nn.Linear, nn.Conv2d), needs_targets=True, late_scale=False)
+            return Requirements(hooks=_LAYERS, needs_targets=True, late_scale=False)
 
-        return Requirements(hooks=(nn.Linear, nn.Conv2d))
+        return Requirements(hooks=_LAYERS)
 
     def init(self, params: Params, ctx: FitContext, /) -> KronStat:
         """Zero factor sums per block, `[in (+1), in (+1)]` and `[out, out]`.
@@ -598,10 +624,11 @@ class KFAC:
 
         Raises:
             CapabilityError: The likelihood is not one KFAC takes (see `supports`), the
-                model was not built from an `nn.Module`, the capabilities miss `requires`
-                (`Capabilities.check`, which also refuses blocks not reached by hooks or of
-                another type, and parameters that were `selected`, since hooks see whole
-                tensors), the likelihood has a late hyperparameter with
+                model was not built from an `nn.Module`, a block is a hooked layer of
+                another type than Linear, Conv1d or Conv2d (a norm layer), the capabilities
+                miss `requires` (`Capabilities.check`, which also refuses blocks not reached
+                by hooks or of another type, and parameters that were `selected`, since
+                hooks see whole tensors), the likelihood has a late hyperparameter with
                 `"empirical"`, a parameter is a tied tensor or one the outputs don't depend
                 on (`caps.connected`), a layer runs more than once per forward or doesn't
                 see a fixed number of rows per example on dim 0 (when the probe counted
@@ -620,6 +647,11 @@ class KFAC:
             raise CapabilityError("KFAC needs a model built from an nn.Module")
 
         blocks = ctx.layout.blocks
+        unfactored = _unfactored(blocks, ctx.caps)
+
+        if unfactored is not None:
+            raise CapabilityError(unfactored)
+
         ctx.caps.check(self.requires, "KFAC", blocks=blocks)
         check_likelihood(self.requires, ctx.likelihood, "KFAC")
 
