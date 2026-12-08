@@ -2872,3 +2872,190 @@ def test_hooked_observed_diag_at_extreme_scales_in_float32(sigma, hk_blocks):
 
     assert hk_blocks and torch.isfinite(got).all()
     assert float((got.double() - want).abs().max() / want.abs().max()) < 1e-5
+
+
+# --- DiagGGN(fisher="mc") through hessiankit ------------------------------------------------
+
+
+def _mc_by_hand(model, x, y, weights, generator, mc_samples, ignore_index=None):
+    r"""$\sum_n w_n \frac{1}{S} \sum_s g_{ns}^2$ per parameter, for a Categorical on the last
+    axis, with `torch.func`.
+
+    The draws follow `_DiagSplit`'s documented order: a generator spawned from the batch's,
+    then one `sample` call per draw on the batch's outputs. Masked positions (labels equal
+    to `ignore_index`) drop out of the log-likelihood by hand.
+    """
+
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    f = torch.func.functional_call(model, params, (x,))
+    draws = core.spawn_generator(generator, device=x.device)
+    ys = [core.sample(Categorical(), f, generator=draws) for _ in range(mc_samples)]
+    keep = torch.ones(y.shape, dtype=x.dtype) if ignore_index is None else (y != ignore_index)
+    keep = keep.to(x.dtype)
+
+    def lp(p, xi, yi, ki):
+        logits = torch.func.functional_call(model, p, (xi.unsqueeze(0),)).squeeze(0)
+        picked = torch.log_softmax(logits, -1).gather(-1, yi.unsqueeze(-1)).squeeze(-1)
+
+        return (picked * ki).sum()
+
+    w = torch.ones(x.shape[0], dtype=x.dtype) if weights is None else weights
+    out = {k: torch.zeros_like(v) for k, v in params.items()}
+
+    for yd in ys:
+        g = vmap(torch.func.grad(lp), in_dims=(None, 0, 0, 0))(params, x, yd, keep)
+
+        for k in out:
+            wk = w.reshape(-1, *[1] * (g[k].ndim - 1))
+            out[k] = out[k] + (wk * g[k] ** 2).sum(0) / mc_samples
+
+    return out
+
+
+def _flat_sums(ctx, per_param):
+    return {b: ctx.layout.flatten(per_param, b) for b in ctx.layout.blocks}
+
+
+@pytest.mark.parametrize("mc_samples", [1, 3])
+@pytest.mark.parametrize("net", ["mlp", "seq", "masked"])
+def test_hooked_mc_diag_is_per_example_squares(net, mc_samples, hk_blocks):
+    """For a given generator, the hooked MC diagonal is the weighted sum of the squared
+    per-example score gradients at the drawn targets, to round-off. One example weighs 0,
+    and with "masked" some positions and a whole example are void."""
+
+    model, lik, x, y = _masked_seq() if net == "masked" else _hooked_net(net)
+    ignore = -100 if net == "masked" else None
+    ctx, params = _probed(model, lik, x, y)
+    weights = torch.rand(12, dtype=torch.float64) + 0.5
+    weights[5] = 0
+    bs = _split(x, y, weights=weights)
+    method = DiagGGN(fisher="mc", mc_samples=mc_samples)
+
+    got = fold(method, params, ctx, bs)
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    want = {b: torch.zeros_like(s) for b, s in got.sum.items()}
+
+    for i, b in enumerate(bs):
+        ref = _mc_by_hand(model, b.inputs, b.targets, b.weights, _gen(i), mc_samples, ignore)
+
+        for k, v in _flat_sums(ctx, ref).items():
+            want[k] = want[k] + v
+
+    for b in want:
+        torch.testing.assert_close(got.sum[b], want[b], rtol=1e-10, atol=1e-14)
+
+    torch.testing.assert_close(got.weight, weights.sum())
+
+
+def test_hooked_mc_diag_converges_to_the_exact_diagonal(hk_blocks):
+    """The MC Fisher's expectation is the GGN. With N S = 12 * 4000 draws of per-example
+    squares, the relative error of each entry is a few percent at most."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    method = DiagGGN(fisher="mc", mc_samples=4000)
+
+    op = method.finalize(fold(method, params, ctx, [Batch(x, y)]))
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    for b, s in block_slices(ctx, names).items():
+        got, want = op.blocks[b].diagonal(), full.diagonal()[s]
+        m = want > 1e-3
+
+        assert ((got[m] - want[m]).abs() / want[m]).max() < 0.1
+
+
+def test_hooked_mc_diag_is_less_noisy_than_summed_squares():
+    """At S = 1, per-example squares are much closer to the exact diagonal than the square
+    of the batch-summed gradient, averaged over seeds."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    want = full.diagonal()
+
+    def error(method):
+        errs = []
+
+        for seed in range(20):
+            stat = method.update(method.init(params, ctx), params, Batch(x, y), _gen(seed), ctx)
+            got = torch.cat([stat.sum[b] for b in ctx.layout.blocks]) / 12
+            errs.append((got - want).norm() / want.norm())
+
+        return torch.stack(errs).mean()
+
+    assert error(DiagGGN(fisher="mc")) < 0.6 * error(curvature._DiagSampled())
+
+
+def test_hooked_mc_diag_routes_other_blocks_to_the_sampled_path(hk_blocks):
+    """On a root parameter, the numbers are `_DiagSampled`'s, seed for seed."""
+
+    model, lik, x, y = _hooked_net("mixed")
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(fisher="mc", mc_samples=2)
+    old = curvature._DiagSampled(mc_samples=2)
+
+    got = fold(method, params, ctx, bs)
+    want = fold(old, params, ctx, bs)
+
+    assert set(hk_blocks) == {("lin",)}
+    torch.testing.assert_close(got.sum["<root>"], want.sum["<root>"], rtol=0, atol=0)
+    assert torch.isfinite(got.sum["lin"]).all() and (got.sum["lin"] > 0).any()
+    assert not torch.equal(got.sum["lin"], want.sum["lin"])
+
+
+def test_hooked_mc_diag_is_deterministic_given_the_generator():
+    model, lik, x, y = _hooked_net("seq")
+    ctx, params = _probed(model, lik, x, y)
+    method = DiagGGN(fisher="mc", mc_samples=2)
+
+    def run(seed):
+        return method.update(method.init(params, ctx), params, Batch(x, y), _gen(seed), ctx)
+
+    a, b, c = run(7), run(7), run(8)
+
+    for k in a.sum:
+        assert torch.equal(a.sum[k], b.sum[k])
+
+    assert any(not torch.equal(a.sum[k], c.sum[k]) for k in a.sum)
+
+
+def test_hooked_mc_diag_chunks_the_draws(hk_blocks):
+    """`chunk_bytes` bounds the draws per hessiankit run; the chunks add up to the whole."""
+
+    model, lik, x, y = _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    batch = _split(x, y, k=1)
+    whole = curvature._DiagSplit(fisher="mc", mc_samples=5)
+
+    want = whole.finalize(fold(whole, params, ctx, batch))
+    assert len(hk_blocks) == 1
+
+    # One draw's factor is 12 x 5 x 3 float64 numbers.
+    per_draw = 12 * 15 * 8
+
+    for draws, runs in ((1, 5), (2, 3), (5, 1)):
+        hk_blocks.clear()
+        method = curvature._DiagSplit(fisher="mc", mc_samples=5, chunk_bytes=draws * per_draw)
+        _assert_same_diag(method.finalize(fold(method, params, ctx, batch)), want)
+
+        assert len(hk_blocks) == runs
+
+
+@pytest.mark.parametrize("net", ["mlp", "mixed"])
+def test_hooked_mc_diag_detaches_the_params(net):
+    """As the sampled path promises, no gradient flows back to the params."""
+
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    p = {k: v.clone().requires_grad_() for k, v in params.items()}
+
+    stat = fold(DiagGGN(fisher="mc"), p, ctx, _split(x, y))
+
+    assert all(not s.requires_grad for s in stat.sum.values())
+    assert not stat.weight.requires_grad
