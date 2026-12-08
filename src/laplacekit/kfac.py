@@ -851,7 +851,8 @@ class EKFAC:
 
     The result holds a `KronEigenbasis` per layer with no Kronecker factors
     (`factors=()`), so `lk.priors.KronSum` can't take an EKFAC posterior. In a fit by
-    hand, the eigenvalues are differentiable in the params with the basis held fixed.
+    hand, the eigenvalues are differentiable in the params and the basis is detached, so
+    products and solves with the result differentiate through the eigenvalues only.
 
     Args:
         fisher: As in `KFAC`, for both passes.
@@ -1013,8 +1014,11 @@ class _Corrected:
 
         blocks: dict[str, KronEigenbasis] = {}
 
+        # The detached basis the sums were taken in, so the result differentiates through
+        # the corrected eigenvalues only.
         for b, op in self.basis.blocks.items():
             evals = (stat.sum[b] / stat.weight).to(op.evals.dtype)
-            blocks[b] = KronEigenbasis(op.evecs_a, op.evecs_g, evals, op.has_bias, op.weight_shape)
+            qa, qg = op.evecs_a.detach(), op.evecs_g.detach()
+            blocks[b] = KronEigenbasis(qa, qg, evals, op.has_bias, op.weight_shape)
 
         return BlockDiag(blocks)

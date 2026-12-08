@@ -428,6 +428,97 @@ def test_by_hand_fit_is_differentiable():
     assert any(g.abs().sum() > 0 for g in grads)
 
 
+def test_by_hand_fit_holds_the_basis_fixed():
+    """The result's basis is the detached one the second pass used: products and solves
+    differentiate through the corrected eigenvalues only."""
+
+    _, ctx, params, x, y = _setup("mlp")
+    live = {k: v.clone().requires_grad_(True) for k, v in params.items()}
+    post = _fit(EKFAC(), live, ctx, _batches(x, y))
+    g = torch.Generator().manual_seed(3)
+
+    for op in post.blocks.values():
+        assert not op.evecs_a.requires_grad and not op.evecs_g.requires_grad
+        assert op.evals.requires_grad
+
+        fixed = core.KronEigenbasis(
+            op.evecs_a.detach(), op.evecs_g.detach(), op.evals, op.has_bias, op.weight_shape
+        )
+        v = torch.randn(op.evals.numel(), generator=g, dtype=torch.float64)
+
+        for f in (
+            lambda o, v=v: o.mv(v).sum(),
+            lambda o, v=v: o.add_isotropic(torch.tensor(1.0, dtype=torch.float64)).solve(v).sum(),
+        ):
+            got = torch.autograd.grad(
+                f(op), list(live.values()), retain_graph=True, allow_unused=True
+            )
+            want = torch.autograd.grad(
+                f(fixed), list(live.values()), retain_graph=True, allow_unused=True
+            )
+
+            for a, b in zip(got, want, strict=True):
+                if b is None:
+                    assert a is None
+                    continue
+
+                assert torch.isfinite(a).all()
+                torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-14)
+
+
+def _scores(model, params, x, y, block: str, per_position: bool) -> Tensor:
+    """Gradients of the log-likelihood at the targets on `block`'s `[W | b]`: one per
+    example (summed over its positions), `[N, out, K]`, or one per position, `[N, T, out, K]`.
+    """
+
+    w = params[f"{block}.weight"]
+    fixed = {k: v.detach() for k, v in model.named_parameters()}
+
+    def loglik(m: Tensor) -> Tensor:
+        p = dict(fixed)
+        p[f"{block}.weight"] = m[:, :-1].reshape(w.shape)
+        p[f"{block}.bias"] = m[:, -1]
+        logp = functional_call(model, p, (x,)).log_softmax(-1)
+        per = logp.gather(-1, y[..., None]).squeeze(-1)  # [N, T]
+
+        return per if per_position else per.sum(-1)
+
+    m = torch.cat([w.reshape(w.shape[0], -1), fixed[f"{block}.bias"][:, None]], 1)
+
+    return jacrev(loglik)(m)
+
+
+def test_empirical_is_the_whole_example_score_diagonal():
+    """With `"empirical"` on outputs `[N, T, C]`, the eigenvalues are the weighted mean of
+    the squared whole-example scores in KFAC's basis. That differs from the GGN's diagonal
+    and from summing squared per-position scores, so the check tells them apart."""
+
+    model, ctx, params, x, y = _setup("tokens")
+    w = torch.rand(N, generator=torch.Generator().manual_seed(2), dtype=torch.float64) + 0.5
+    bs = [Batch(x[i : i + BATCH], y[i : i + BATCH], w[i : i + BATCH]) for i in range(0, N, BATCH)]
+    post = _fit(EKFAC(fisher="empirical"), params, ctx, bs)
+
+    for b, op in post.blocks.items():
+        qa, qg = op.evecs_a, op.evecs_g
+
+        def rotated(g: Tensor, qa: Tensor = qa, qg: Tensor = qg) -> Tensor:
+            return (qg.T @ g @ qa) ** 2
+
+        whole = rotated(_scores(model, params, x, y, b, per_position=False))
+        want = torch.einsum("n,nij->ij", w, whole) / w.sum()
+
+        torch.testing.assert_close(op.evals, want, rtol=1e-9, atol=1e-12)
+
+        per = rotated(_scores(model, params, x, y, b, per_position=True)).sum(1)
+        positions = torch.einsum("n,nij->ij", w, per) / w.sum()
+        q = _basis(op)
+        ggn = torch.diagonal(q.T @ _dense_ggn(model, ctx.likelihood, params, x, b, True) @ q)
+        scale = want.norm()
+
+        assert (positions - want).norm() > 0.05 * scale
+        assert (ggn.reshape(want.shape) - want).norm() > 0.05 * scale
+
+
 def test_front_door():
     model, _, _, x, y = _setup("mlp")
     model = model.float()
