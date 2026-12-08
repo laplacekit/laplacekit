@@ -26,7 +26,7 @@ def _tensor(x: object) -> torch.Tensor:
 def _load(model: nn.Module, state: dict) -> nn.Module:
     model.to(DT).load_state_dict({k: _tensor(v) for k, v in state.items()})
 
-    return model
+    return model.eval()
 
 
 def _flat(prec: object) -> torch.Tensor:

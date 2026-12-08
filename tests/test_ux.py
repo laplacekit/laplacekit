@@ -27,7 +27,7 @@ def _data(n: int = 60):
 
 def _model():
     torch.manual_seed(0)
-    return nn.Sequential(nn.Linear(2, 6), nn.Tanh(), nn.Linear(6, 3))
+    return nn.Sequential(nn.Linear(2, 6), nn.Tanh(), nn.Linear(6, 3)).eval()
 
 
 def _batches(x, y, k: int = 3):

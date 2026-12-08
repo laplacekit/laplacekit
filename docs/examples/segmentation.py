@@ -32,7 +32,7 @@
 #   p(\theta \mid \mathcal{D}) \approx \mathcal{N}(\theta \mid \theta_*, \Sigma) , \qquad \Sigma^{-1} = \lambda I + N G ,
 # $$
 #
-# with $\theta_*$ the published weights, $\lambda$ the prior precision, $N$ the number of training images, and $G$ the diagonal of the Fisher, averaged over the images.
+# with $\theta_*$ the published weights, $\lambda$ the prior precision, $N$ the number of training images, and $G$ the Fisher of that layer in Kronecker-factored form (KFAC), averaged over the images.
 # The logits are linear in $\theta$, so we can draw them from the posterior: $f^{(1)}, \dots, f^{(S)}$.
 # At pixel $i$, each draw gives class probabilities $p_s = \mathrm{softmax}(f^{(s)}_i)$.
 # The epistemic uncertainty at the pixel is how much the draws disagree, which we measure by the mutual information between the label and $\theta$:
@@ -135,12 +135,12 @@ posterior = lk.laplace(fn, data, lik, generator=generator)
 print(posterior)
 
 # %% [markdown]
-# The subset is `decode_head.classifier`, and the curvature is the diagonal of the Monte Carlo Fisher.
-# One image has about 2.5 million logits, too many for the exact GGN, so the Fisher draws labels from the model and averages their squared gradients.
+# The subset is `decode_head.classifier`, and the curvature is KFAC with the Monte Carlo Fisher.
+# One image has about 2.5 million logits, too many for the exact GGN, so the Fisher draws labels from the model.
 #
 # ::: {.callout-note}
-# `lk.KFAC` can't leave outputs out, so it raises a `CapabilityError` for a likelihood with `ignore_index`.
-# This is why the default curvature for a segmentation model is the diagonal.
+# The void pixels, labelled 255, are left out of both Kronecker factors.
+# KFAC can do this because the classifier runs on the same $128 \times 128$ grid as the logits, so each void logit marks the classifier input it came from.
 # :::
 #
 # ## Uncertainty maps
@@ -261,9 +261,9 @@ clean_axes(axes)
 plt.show()
 
 # %% [markdown]
-# On the clean images, the epistemic map is dim, apart from a few small details such as the chimneys.
-# With the box blurred, it brightens inside the box and stays as it was outside it.
-# The castle shows this best: the box holds the brightest pixels of the map.
+# On the clean images, the epistemic map is brightest on small details, such as the chimneys, and on the ground in front of the buildings.
+# With the castle's box blurred, the map brightens inside the box and stays as it was outside it, so the box holds the brightest pixels of the map.
+# The house's box doesn't stand out like this: it stays about as bright as the wall around it.
 #
 # ### Aleatoric and epistemic
 #
@@ -277,7 +277,7 @@ plt.show()
 # The aleatoric part is what the pixel itself leaves open, e.g., on the border between two classes, and more data would not remove it.
 # `lk.predictive.entropies` returns all three, as `.total`, `.aleatoric` and `.epistemic`.
 # Here they are for the castle with its box blurred.
-# The total and aleatoric maps share a colour scale; the epistemic map is much smaller and has its own.
+# The total and aleatoric maps share a colour scale; the epistemic map has its own.
 
 # %%
 _, blurred, box, _, (total, aleatoric, epistemic) = rows[1]
@@ -305,9 +305,8 @@ clean_axes(axes)
 plt.show()
 
 # %% [markdown]
-# Most of the total is aleatoric.
-# It is bright along the borders between classes and in the dark foreground, so the blurred box doesn't stand out in it.
-# In the epistemic map, it does.
+# The aleatoric map is bright along the borders between classes and in the dark foreground, and the blurred box barely shows in it.
+# The epistemic map is brightest in the box, and the total map is bright there because of it.
 #
 # ### A noise head
 #
@@ -438,7 +437,7 @@ print(posterior_sam)
 
 # %% [markdown]
 # The subset is the last layer of the mask path, `proj_out` of the first output hypernetwork MLP.
-# The Bernoulli likelihood masks nothing, so the curvature is KFAC.
+# The curvature is KFAC, as for SegFormer.
 #
 # The figure shows the house, clean and with the same box as above blurred, and the prompt box in white.
 # The columns are the MAP mask, the Laplace predictive's $p(\text{mask})$, and the epistemic entropy.

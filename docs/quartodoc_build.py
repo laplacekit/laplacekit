@@ -7,8 +7,9 @@ table.
 
 Griffe rebuilds `__init__` only for classes decorated with
 `dataclasses.dataclass`. Our components use `@pytree`, which makes a frozen
-dataclass, and mark fields with `static(...)`. Without telling griffe, their
-pages show an empty signature and every field as required.
+dataclass, and mark fields with `static(...)`, `added_static(...)` or
+`added_leaf(...)`. Without telling griffe, their pages show an empty signature
+and every field as required.
 """
 
 from typing import Any
@@ -28,6 +29,10 @@ FIELD = {
     "dataclasses.field",
     "laplacekit.core.static",
     "laplacekit.core._pytree.static",
+    "laplacekit.core.added_static",
+    "laplacekit.core._pytree.added_static",
+    "laplacekit.core.added_leaf",
+    "laplacekit.core._pytree.added_leaf",
 }
 
 

@@ -24,7 +24,7 @@ from laplacekit.core import (
     select,
 )
 from laplacekit.curvature import DenseGGN
-from laplacekit.likelihoods import Gaussian
+from laplacekit.likelihoods import Categorical, Gaussian
 
 
 class Gauss:
@@ -276,6 +276,262 @@ def test_hooked_conv2d_and_type_filter() -> None:
 
     with pytest.raises(CapabilityError, match="0"):
         caps.check(Requirements(hooks=(nn.Linear,)), "KFAC", blocks=["0", "2"])
+
+
+def test_hooked_calls_count_each_forward() -> None:
+    class Twice(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 3)
+            self.out = nn.Linear(3, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            return self.out(self.lin(self.lin(x)))
+
+    caps = probe(ModelFn.from_module(Twice()), Gauss(), _batch())
+
+    assert caps.hooked_calls == {"lin": 2, "out": 1}
+
+
+def test_hooked_ndim_and_positions_of_a_sequence_linear() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 4))
+    batch = Batch(inputs=torch.randn(4, 7, 3), targets=torch.randint(0, 4, (4, 7)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_ndim == {"0": 3, "2": 3}
+    assert caps.hooked_positions == {"0": 7, "2": 7}
+    assert caps.output_positions == 7
+
+
+def test_hooked_positions_of_a_strided_conv() -> None:
+    m = nn.Sequential(nn.Conv2d(1, 2, 3, stride=2, padding=1), nn.Flatten(), nn.Linear(32, 3))
+    batch = Batch(inputs=torch.randn(4, 1, 8, 8), targets=torch.randint(0, 3, (4,)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_ndim == {"0": 4, "2": 2}
+    assert caps.hooked_positions == {"0": 16, "2": 1}
+    assert caps.output_positions == 1
+
+
+def test_output_positions_without_the_class_axis() -> None:
+    m = nn.Sequential(nn.Conv2d(2, 3, 1))
+    batch = Batch(inputs=torch.randn(4, 2, 5, 5), targets=torch.randint(0, 3, (4, 5, 5)))
+    caps = probe(ModelFn.from_module(m), Categorical(class_dim=1), batch)
+
+    assert caps.hooked_positions == {"0": 25}
+    assert caps.output_positions == 25
+
+
+def test_output_positions_of_an_mlp_classifier() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 4))
+    batch = Batch(inputs=torch.randn(4, 3), targets=torch.randint(0, 4, (4,)))
+    caps = probe(ModelFn.from_module(m), Categorical(), batch)
+
+    assert caps.hooked_positions == {"0": 1, "2": 1}
+    assert caps.output_positions == 1
+
+
+def test_output_positions_unknown_without_event_axes_or_one_tensor() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2))
+
+    assert probe(ModelFn.from_module(m), Gauss(), _batch()).output_positions is None
+
+    class Dict(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 4)
+
+        def forward(self, x: Tensor) -> dict[str, Tensor]:
+            return {"a": self.lin(x)}
+
+    batch = Batch(inputs=torch.randn(4, 3), targets={"a": torch.randint(0, 4, (4,))})
+    caps = probe(ModelFn.from_module(Dict()), {"a": Categorical()}, batch)
+
+    assert caps.output_positions is None
+
+
+def test_hooked_rows_per_example() -> None:
+    m = nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2))
+
+    assert probe(ModelFn.from_module(m), Gauss(), _batch()).hooked_rows == {"0": 1, "2": 1}
+
+    # Both sides of a pair through one call: the layers see 2 rows per example.
+    def pairs(p: Any, x: Tensor) -> Tensor:
+        r = torch.func.functional_call(m, p, (torch.cat([x, -x]),))
+
+        return r[: x.shape[0]] - r[x.shape[0] :]
+
+    caps = probe(ModelFn(pairs, m), Gauss(), _batch())
+
+    assert caps.hooked_rows == {"0": 2, "2": 2}
+
+
+def test_hooked_rows_hold_for_one_example() -> None:
+    """Rows per example must not depend on the batch size. A sequence-first layer sees `T`
+    rows for any number of examples: `T / 2` on the probe's two examples, `T` on one. It
+    gets no entry. A layer on flattened tokens sees `T` rows per example on both."""
+
+    class SeqFirst(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = nn.Linear(3, 4)
+            self.flat = nn.Linear(3, 4)
+            self.head = nn.Linear(4, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            n, t, d = x.shape
+            seq = self.seq(x.transpose(0, 1)).mean(0)
+            flat = self.flat(x.reshape(n * t, d)).reshape(n, t, -1).mean(1)
+
+            return self.head(seq + flat)
+
+    caps = probe(ModelFn.from_module(SeqFirst()), Gauss(), _batch((4, 8, 3)))
+
+    assert caps.hooked == frozenset({"seq", "flat", "head"})
+    assert caps.hooked_rows == {"flat": 8, "head": 1}
+
+    # One example: rows per example and a fixed dim 0 look the same, so only the layers
+    # with one row keep an entry.
+    one = probe(ModelFn.from_module(SeqFirst()), Gauss(), _batch((1, 8, 3)))
+
+    assert one.hooked_rows == {"head": 1}
+
+
+class _FixedDim0(nn.Module):
+    """Layers whose dim 0 is 2 for any number of examples: `[2, N, 3]` and `[T=2, N, 3]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sides = nn.Linear(3, 4)
+        self.seq = nn.Linear(3, 4)
+        self.head = nn.Linear(4, 2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        sides = self.sides(torch.stack([x[:, 0], x[:, 1]])).sum(0)
+        seq = self.seq(x.transpose(0, 1)).mean(0)
+
+        return self.head(torch.tanh(sides + seq))
+
+
+def test_hooked_rows_skip_a_dim_0_fixed_at_the_probes_examples() -> None:
+    """On the probe's two examples, a dim 0 fixed at 2 looks like one row per example. The
+    forward on one example shows it doesn't scale with the examples: no entry."""
+
+    caps = probe(ModelFn.from_module(_FixedDim0()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked == frozenset({"sides", "seq", "head"})
+    assert caps.hooked_rows == {"head": 1}
+    assert "hooked_rows" not in caps.failures
+
+
+class _Shapes(nn.Module):
+    """Wraps a model and records the shape of each plain (not functorch-wrapped) input."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+        self.shapes: list[tuple[int, ...]] = []
+
+    def forward(self, x: Tensor) -> Tensor:
+        if not torch._C._functorch.is_functorch_wrapped_tensor(x):
+            self.shapes.append(tuple(x.shape))
+
+        return self.inner(x)
+
+
+@pytest.mark.parametrize(
+    "inner, shape",
+    [
+        (lambda: nn.Sequential(nn.Linear(3, 5), nn.Tanh(), nn.Linear(5, 2)), (4, 3)),
+        (
+            lambda: nn.Sequential(
+                nn.Conv2d(3, 2, 3), nn.Tanh(), nn.Flatten(), nn.Linear(2 * 4 * 4, 2)
+            ),
+            (4, 3, 6, 6),
+        ),
+    ],
+    ids=["mlp", "cnn"],
+)
+def test_plain_models_get_no_forward_on_one_example(inner: Any, shape: tuple[int, ...]) -> None:
+    m = _Shapes(inner())
+    caps = probe(ModelFn.from_module(m), Gauss(), _batch(shape))
+
+    assert set(caps.hooked_rows.values()) == {1}
+    assert m.shapes and all(s[0] == 2 for s in m.shapes)
+
+    # The check itself does run where it matters.
+    fixed = _Shapes(_FixedDim0())
+    probe(ModelFn.from_module(fixed), Gauss(), _batch((4, 2, 3)))
+
+    assert (1, 2, 3) in fixed.shapes
+
+
+def test_hooked_rows_keep_what_a_failing_check_saw() -> None:
+    """The forward on one example fails after `sides` ran: `sides` is checked (no entry,
+    its dim 0 is fixed), `seq` was not reached (no entry), and the failure is recorded."""
+
+    class Fails(_FixedDim0):
+        def forward(self, x: Tensor) -> Tensor:
+            sides = self.sides(torch.stack([x[:, 0], x[:, 1]])).sum(0)
+
+            if x.shape[0] == 1:
+                raise RuntimeError("one example")
+
+            seq = self.seq(x.transpose(0, 1)).mean(0)
+
+            return self.head(torch.tanh(sides + seq))
+
+    class Pairs(nn.Module):
+        """`first` sees both sides as `[2N, 3]` (2 rows per example), then `[N, T=1, 4]`."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.first = nn.Linear(3, 4)
+            self.late = nn.Linear(4, 2)
+
+        def forward(self, x: Tensor) -> Tensor:
+            n = x.shape[0]
+            h = self.first(torch.cat([x[:, 0], x[:, 1]]))
+            h = (h[:n] - h[n:])[:, None]
+
+            if n == 1:
+                raise RuntimeError("one example")
+
+            return self.late(h)[:, 0]
+
+    caps = probe(ModelFn.from_module(Fails()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked_rows == {"head": 1}
+    assert caps.failures["hooked_rows"] == "RuntimeError: one example"
+
+    # What the check saw before the failure stands: `first` keeps its 2 rows per example.
+    caps = probe(ModelFn.from_module(Pairs()), Gauss(), _batch((4, 2, 3)))
+
+    assert caps.hooked_rows == {"first": 2}
+    assert caps.failures["hooked_rows"] == "RuntimeError: one example"
+
+
+def test_hooked_rows_unknown_without_one_tensor() -> None:
+    class Dict(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 4)
+
+        def forward(self, x: Tensor) -> dict[str, Tensor]:
+            return {"a": self.lin(x)}
+
+    batch = Batch(inputs=torch.randn(4, 3), targets={"a": torch.randint(0, 4, (4,))})
+    caps = probe(ModelFn.from_module(Dict()), {"a": Categorical()}, batch)
+
+    assert caps.hooked == frozenset({"lin"}) and caps.hooked_rows == {}
+
+
+def test_new_capability_fields_default_empty() -> None:
+    caps = Capabilities()
+
+    assert caps.hooked_calls == {} and caps.hooked_ndim == {} and caps.hooked_positions == {}
+    assert caps.hooked_rows == {}
+    assert caps.output_positions is None
 
 
 def test_check_without_blocks_ignores_hooks() -> None:
@@ -1342,7 +1598,7 @@ class _CkptHead(nn.Module):
 # that don't require gradients, and torch warns about it.
 @pytest.mark.filterwarnings("ignore:None of the inputs have requires_grad=True:UserWarning")
 def test_reentrant_checkpoint_leaves_connectivity_unknown_for_its_consumers() -> None:
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
     from laplacekit.subsets import last_layer
 
     m = _CkptHead()
@@ -1542,7 +1798,7 @@ def test_scoped_connectivity_pass_behind_a_reentrant_checkpoint_is_unknown() -> 
 def test_scoped_connectivity_pass_without_a_graph_is_unknown() -> None:
     """A forward under `no_grad` gives no evidence: `None`, not empty sets."""
 
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     class NoGrad(nn.Module):
         def __init__(self) -> None:
@@ -1567,7 +1823,7 @@ def test_scoped_connectivity_pass_without_a_graph_is_unknown() -> None:
 def test_connectivity_unknown_when_only_the_likelihood_has_a_graph(scoped: bool) -> None:
     """A learnable sigma gives the log-likelihood a graph; the outputs still have none."""
 
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     class NoGrad(nn.Module):
         def __init__(self) -> None:

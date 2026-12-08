@@ -19,6 +19,8 @@ from laplacekit.core import (
     ModelFn,
     Selection,
     StructureError,
+    added_leaf,
+    added_static,
 )
 
 F64 = torch.float64
@@ -28,7 +30,7 @@ X_TEST = torch.tensor([[0.0, 1.0], [3.0, -1.0], [-2.0, 0.5]], dtype=F64)
 def _mlp(seed: int = 0, dtype: torch.dtype = F64) -> nn.Module:
     torch.manual_seed(seed)
 
-    return nn.Sequential(nn.Linear(2, 16), nn.Tanh(), nn.Linear(16, 3)).to(dtype)
+    return nn.Sequential(nn.Linear(2, 16), nn.Tanh(), nn.Linear(16, 3)).to(dtype).eval()
 
 
 def _data(n: int, seed: int, dtype: torch.dtype = F64) -> list[lk.Batch]:
@@ -241,6 +243,98 @@ def test_registered_dataclass_round_trips() -> None:
     f.seek(0)
 
     assert lk.load(f, _mlp())["thing"] == _Registered(2)
+
+
+def test_load_fills_fields_newer_than_the_file_with_their_defaults() -> None:
+    """A `Capabilities` saved before its `added_static` fields existed loads them empty."""
+
+    blob = torch.load(_saved({"caps": Capabilities(vjp=True)}), weights_only=True)
+    fields = blob["spec"]["dict"][0][1]["fields"]
+
+    for name in (
+        "hooked_calls",
+        "hooked_ndim",
+        "hooked_positions",
+        "hooked_rows",
+        "output_positions",
+    ):
+        del fields[name]
+
+    loaded = lk.load(_forged(blob["spec"]), _mlp())["caps"]
+
+    assert loaded == Capabilities(vjp=True)
+    assert loaded.hooked_calls == {} and loaded.output_positions is None
+
+
+def test_load_refuses_a_missing_field_not_marked_as_added() -> None:
+    """Only `added_static` fields load their default; any other missing field raises."""
+
+    missing = {"class": f"{__name__}:_Defaulted", "fields": {"n": 2}}
+
+    with pytest.raises(StructureError, match="other fields"):
+        lk.load(_forged(missing), _mlp())
+
+    extra = {"class": f"{__name__}:_Registered", "fields": {"n": 2, "m": 3}}
+
+    with pytest.raises(StructureError, match="other fields"):
+        lk.load(_forged(extra), _mlp())
+
+
+def test_load_fills_a_field_marked_as_added() -> None:
+    spec = {"class": f"{__name__}:_Defaulted", "fields": {"n": 2, "k": 1}}
+
+    assert lk.load(_forged(spec), _mlp()) == _Defaulted(2, k=1)
+
+
+def test_load_fills_a_leaf_marked_as_added() -> None:
+    """An `added_leaf` field is a pytree leaf, and a file without it loads its default."""
+
+    now = _Scaled(torch.ones(2), torch.tensor(3.0))
+
+    assert len(lk.core.tree_leaves(now)) == 2
+    assert lk.load(_saved(now), _mlp()).scale == 3.0
+
+    blob = torch.load(_saved(now), weights_only=True)
+    del blob["spec"]["fields"]["scale"]
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+    loaded = lk.load(old, _mlp())
+
+    assert loaded.scale is None
+    torch.testing.assert_close(loaded.x, torch.ones(2))
+
+
+def test_load_puts_a_defaulted_leaf_on_the_map_location() -> None:
+    """A tensor default goes where the file's tensors go."""
+
+    blob = torch.load(_saved(_Offset(torch.ones(2), torch.ones(2))), weights_only=True)
+    del blob["spec"]["fields"]["offset"]
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+    loaded = lk.load(old, _mlp(), map_location="meta")
+
+    assert loaded.x.device.type == "meta" and loaded.offset.device.type == "meta"
+
+
+@lk.core.pytree
+class _Offset:
+    x: torch.Tensor
+    offset: torch.Tensor = added_leaf(default_factory=lambda: torch.zeros(2))
+
+
+@lk.core.pytree
+class _Scaled:
+    x: torch.Tensor
+    scale: torch.Tensor | None = added_leaf(default=None)
+
+
+@lk.core.pytree
+class _Defaulted:
+    n: int = lk.core.static()
+    k: int = lk.core.static(default=0)
+    tags: tuple[str, ...] = added_static(default=("old",))
 
 
 @dataclasses.dataclass(frozen=True)

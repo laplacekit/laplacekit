@@ -48,6 +48,8 @@ for _ in range(500):
     nn.functional.mse_loss(model(x), y).backward()
     opt.step()
 
+model.eval()
+
 post = lk.laplace(model, [(x, y)], StudentT())
 out = lk.predict_outputs(post, x[:3])
 out.mean.squeeze(-1), out.stddev.squeeze(-1)

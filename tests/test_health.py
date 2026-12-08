@@ -51,10 +51,9 @@ def test_health_core_ok(monkeypatch):
     assert list(report.packages) == [CORE]
     names = [c.name for c in core]
 
-    assert names == ["torch", "curvlinops-for-pytorch", "autograd", "float64", "torchvision"]
+    assert names == ["torch", "hessiankit", "autograd", "float64", "torchvision"]
     assert all(c.status == "ok" for c in core), core
     assert torch.__version__.split("+")[0] in core[0].detail
-    assert "3.0.1" in core[1].detail
 
     for t in ("vjp", "jvp", "vmap", "vjp_twice"):
         assert t in core[2].detail
@@ -62,36 +61,42 @@ def test_health_core_ok(monkeypatch):
     assert metadata.version("torchvision") in core[4].detail
 
 
-def test_health_core_comes_first(monkeypatch):
+def test_health_checks_hessiankit_against_the_required_range(monkeypatch):
     fake_entry_points(monkeypatch)  # the core only
 
-    assert next(iter(lk.health().packages)) == CORE
+    core = lk.health().packages[CORE]
+    check = next(c for c in core if c.name == "hessiankit")
+    required = next(r for r in metadata.requires(CORE) if r.startswith("hessiankit"))
+
+    assert check.status == "ok"
+    assert metadata.version("hessiankit") in check.detail
+    assert required.removeprefix("hessiankit") in check.detail
+    assert all(c.name != "curvlinops-for-pytorch" for c in core)
 
 
-def test_health_curvlinops_wrong_pin_is_error(monkeypatch):
+@pytest.mark.parametrize("installed", ["0.0.9", "0.2.0"])
+def test_health_hessiankit_outside_the_range_is_error(monkeypatch, installed):
     fake_entry_points(monkeypatch)  # the core only
 
     real = metadata.version
-
-    def version(dist):
-        return "3.0.0" if dist == "curvlinops-for-pytorch" else real(dist)
-
-    monkeypatch.setattr(metadata, "version", version)
+    monkeypatch.setattr(
+        metadata, "version", lambda dist: installed if dist == "hessiankit" else real(dist)
+    )
     report = lk.health()
     check = report.packages[CORE][1]
 
-    assert check.status == "error"
-    assert "3.0.0" in check.detail and "3.0.1" in check.detail
+    assert check.name == "hessiankit" and check.status == "error"
+    assert installed in check.detail and ">=0.1,<0.2" in check.detail
     assert not report.ok
 
 
-def test_health_curvlinops_missing_is_error(monkeypatch):
+def test_health_hessiankit_missing_is_error(monkeypatch):
     fake_entry_points(monkeypatch)  # the core only
 
     real = metadata.version
 
     def version(dist):
-        if dist == "curvlinops-for-pytorch":
+        if dist == "hessiankit":
             raise metadata.PackageNotFoundError(dist)
 
         return real(dist)
@@ -99,8 +104,14 @@ def test_health_curvlinops_missing_is_error(monkeypatch):
     monkeypatch.setattr(metadata, "version", version)
     check = lk.health().packages[CORE][1]
 
-    assert check.status == "error"
-    assert "not installed" in check.detail
+    assert check.name == "hessiankit" and check.status == "error"
+    assert "not installed" in check.detail and ">=0.1,<0.2" in check.detail
+
+
+def test_health_core_comes_first(monkeypatch):
+    fake_entry_points(monkeypatch)  # the core only
+
+    assert next(iter(lk.health().packages)) == CORE
 
 
 class BrokenTorchvision(importlib.abc.MetaPathFinder):
@@ -305,7 +316,7 @@ def test_health_raising_core_check_is_an_error_check(monkeypatch):
     names = [c.name for c in report.packages[CORE]]
     check = report.packages[CORE][3]
 
-    assert names == ["torch", "curvlinops-for-pytorch", "autograd", "float64", "torchvision"]
+    assert names == ["torch", "hessiankit", "autograd", "float64", "torchvision"]
     assert check.status == "error"
     assert "ValueError" in check.detail and "no LAPACK" in check.detail
     assert not report.ok
@@ -342,7 +353,7 @@ def test_health_plugin_cannot_replace_the_core(monkeypatch):
 
     assert [c.name for c in checks] == [
         "torch",
-        "curvlinops-for-pytorch",
+        "hessiankit",
         "autograd",
         "float64",
         "torchvision",

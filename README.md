@@ -135,7 +135,7 @@ Details on the [Why page](https://laplacekit.org/why.html#how-it-compares).
   For example, a wrong argument type, such as `hessian_approx="kron"` or the class `lk.KFAC` instead of an instance, raises a `TypeError` that tells what's the correct argument.
 - `print(post)` shows every choice a fit made.
 - `lk.testing` checks a new plugin against its interface and the laws it must satisfy.
-- `print(lk.health())` reports whether the install works: the torch version, the `curvlinops` pin, autograd on a small model, float64, and each plugin's own checks.
+- `print(lk.health())` reports whether the install works: the torch version, the `hessiankit` version, autograd on a small model, float64, and each plugin's own checks.
 - The docs have an [`llms.txt`](https://laplacekit.org/llms.txt).
 
 ## Citation

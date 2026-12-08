@@ -2,6 +2,8 @@
 
 from laplacekit.core._functorch import is_transformed
 from laplacekit.core._pytree import (
+    added_leaf,
+    added_static,
     as_inputs,
     as_pytree,
     pytree,
@@ -256,6 +258,8 @@ __all__ = [
     "Strategy",
     "Prior",
     "WeightPosterior",
+    "added_leaf",
+    "added_static",
     "as_inputs",
     "as_pytree",
     "check_function_args",

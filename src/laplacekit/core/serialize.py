@@ -12,7 +12,8 @@ calls no function from the file: objects are rebuilt field by field, without the
 constructors. A class must be a `@pytree` class (or one registered with `serializable`)
 that is already imported, or one that laplacekit or a plugin registered under the
 `laplacekit.plugins` entry point defines. A function must be registered with
-`serializable`. The model is not saved: `load` takes it, as `load_state_dict` takes a
+`serializable`. A file must hold every field of its classes, except a field marked as added
+later, which gets its default. The model is not saved: `load` takes it, as `load_state_dict` takes a
 module. The file keeps a fingerprint of the module (each parameter and buffer by name,
 shape, dtype and a hash of its bytes), and `load` checks the model against it.
 """
@@ -30,7 +31,7 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypeVar
 
-from laplacekit.core._pytree import PYTREE_CLASSES
+from laplacekit.core._pytree import PYTREE_CLASSES, loads_default, tree_map
 from laplacekit.core.layout import Layout
 from laplacekit.core.likelihoods import Likelihood
 from laplacekit.core.model import ModelFn, _ModuleForward
@@ -89,6 +90,14 @@ def serializable(obj: T, /) -> T:
 
 
 serializable(Layout)
+
+
+# Classes saved under an older module path, by their old key. Files from laplacekit 1.4
+# name KFAC and its statistic under `laplacekit.curvlinops`.
+_MOVED: Mapping[str, str] = {
+    "laplacekit.curvlinops:KFAC": "laplacekit.kfac:KFAC",
+    "laplacekit.curvlinops:KronStat": "laplacekit.kfac:KronStat",
+}
 
 
 def _trusted_roots() -> set[str]:
@@ -325,6 +334,7 @@ class _Reader:
     def _class(self, key: str) -> type:
         """A registered class: imported in this process, or in a trusted package."""
 
+        key = _MOVED.get(key, key)
         module, _, qual = key.partition(":")
 
         if key not in PYTREE_CLASSES:
@@ -446,11 +456,20 @@ class _Reader:
         return fn
 
     def _object(self, key: str, fields: Any, depth: int) -> Any:
-        cls = self._class(key)
-        names = {f.name for f in dataclasses.fields(cast(Any, cls))}
+        """Rebuild `key` field by field; an added field the file lacks gets its default."""
 
-        if not isinstance(fields, dict) or set(fields) != names:
+        cls = self._class(key)
+        declared = {f.name: f for f in dataclasses.fields(cast(Any, cls))}
+
+        if not isinstance(fields, dict) or not set(fields) <= set(declared):
             raise StructureError(f"load: {key} has other fields than the file's")
+
+        missing = [f for name, f in declared.items() if name not in fields]
+
+        if not all(loads_default(f) for f in missing):
+            raise StructureError(f"load: {key} has other fields than the file's")
+
+        newer = {f.name: self._on_device(_default(f)) for f in missing}
 
         obj = object.__new__(cls)
 
@@ -460,7 +479,27 @@ class _Reader:
             if name == "model":
                 self.wrappers[id(obj)] = self.wrapper
 
+        for name, value in newer.items():
+            object.__setattr__(obj, name, value)
+
         return obj
+
+    def _on_device(self, value: Any) -> Any:
+        """A default's tensors on the loaded tensors' device."""
+
+        def move(leaf: Any) -> Any:
+            return leaf.to(self.device) if isinstance(leaf, Tensor) else leaf
+
+        return tree_map(move, value)
+
+
+def _default(f: dataclasses.Field[Any]) -> Any:
+    """The field's default, or a fresh one from its factory."""
+
+    if f.default_factory is not dataclasses.MISSING:
+        return f.default_factory()
+
+    return f.default
 
 
 def _list(value: Any, what: str) -> list[Any]:

@@ -135,7 +135,7 @@ def classifier():
         nn.functional.cross_entropy(model(x), y).backward()
         opt.step()
 
-    return model, x, y, [(x[:45], y[:45]), (x[45:], y[45:])]
+    return model.eval(), x, y, [(x[:45], y[:45]), (x[45:], y[45:])]
 
 
 def sgd_step(model, x, y):

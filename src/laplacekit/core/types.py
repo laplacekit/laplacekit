@@ -7,7 +7,7 @@ from typing import Final, cast
 from torch import Tensor, nn
 from typing_extensions import TypeAliasType, TypeIs, TypeVar
 
-from laplacekit.core._pytree import as_pytree, pytree, static, tree_leaves
+from laplacekit.core._pytree import added_static, as_pytree, pytree, static, tree_leaves
 
 T = TypeVar("T", infer_variance=True)
 
@@ -259,6 +259,30 @@ class Capabilities:
         vmap: `torch.func.vmap` works.
         hooked_types: Module type of each Linear and Conv2d module whose forward hook
             fired in the probe.
+        hooked_calls: Number of forward calls of each module in `hooked_types`. A layer
+            used twice (shared weights) has 2.
+        hooked_ndim: Number of dims of the first input of each module in `hooked_types`,
+            batch axis included, at its first call.
+        hooked_positions: Positions per example of each module in `hooked_types`, at its
+            first call. For a Linear, the product of its input's middle dims (1 for an
+            `[N, D]` input, `T` for `[N, T, D]`); for a Conv2d, the height times the width
+            of its output.
+        hooked_rows: Rows per example of each module in `hooked_types`, at its first call:
+            the first dim of its input over the outputs' batch size. 1 for most models; 2
+            for a model that runs both sides of a pair through one call, stacked on dim 0.
+            Recorded only when the rows scale with the examples. Not recorded when the
+            outputs are not one tensor, or the rows are not a multiple of the examples.
+            Nor when a forward on one example gives another number: a layer on
+            `[T, N, D]` (sequence first) or on `[2, N, D]` (the sides of a pair stacked on
+            a new dim 0). The probe runs that forward for layers with several rows per
+            example and for Linears on 3 or more dims; when it fails, the layers it didn't
+            reach get no entry, and `failures["hooked_rows"]` holds the error. A probe on
+            one example can't tell rows per example from a fixed dim 0, so it records only
+            the layers with one row.
+        output_positions: Positions per example of the outputs: the entries of f without
+            the likelihood's event axes (`HasEventAxes`), divided by the examples. `None`
+            when not probed, when the likelihood doesn't give its event axes, or when the
+            outputs are not one tensor.
         module_order: Parameterized modules: the root module first, as `"<root>"`
             (`ROOT_BLOCK`), when it owns parameters, then the others in the order their
             forward finished.
@@ -294,6 +318,12 @@ class Capabilities:
     jvp: bool = static(default=False)
     vmap: bool = static(default=False)
     hooked_types: Mapping[str, type[nn.Module]] = static(default_factory=dict[str, type[nn.Module]])
+    # Added after 1.4: files saved before load them empty (not known).
+    hooked_calls: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_ndim: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_positions: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    hooked_rows: Mapping[str, int] = added_static(default_factory=dict[str, int])
+    output_positions: int | None = added_static(default=None)
     module_order: tuple[str, ...] = static(default=())
     tied: Mapping[str, tuple[str, ...]] = static(default_factory=dict[str, tuple[str, ...]])
     event_size: int | None = static(default=None)

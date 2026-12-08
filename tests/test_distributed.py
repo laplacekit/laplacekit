@@ -61,7 +61,7 @@ def _spawn(worker: Any, tmp_path: Path) -> list[Any]:
 
 def _model() -> nn.Module:
     torch.manual_seed(0)
-    return nn.Sequential(nn.Linear(2, 5), nn.Tanh(), nn.Linear(5, 3)).double()
+    return nn.Sequential(nn.Linear(2, 5), nn.Tanh(), nn.Linear(5, 3)).double().eval()
 
 
 def _batches() -> list[lk.Batch]:

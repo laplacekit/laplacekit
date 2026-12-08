@@ -159,7 +159,7 @@ def test_minimize_raises_when_the_start_fails():
 def _mlp_post():
     torch.manual_seed(0)
     x, y = torch.randn(64, 6), torch.randint(0, 4, (64,))
-    model = nn.Sequential(nn.Linear(6, 12), nn.Tanh(), nn.Linear(12, 4))
+    model = nn.Sequential(nn.Linear(6, 12), nn.Tanh(), nn.Linear(12, 4)).eval()
     post = lk.laplace(
         model, [(x, y)], lk.Categorical(), subset=lk.subsets.all, hessian_approx=lk.KFAC()
     )

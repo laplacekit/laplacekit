@@ -48,7 +48,7 @@ def _trained(dtype: torch.dtype):
         nn.functional.cross_entropy(model(x), y).backward()
         opt.step()
 
-    return model, x, y, torch.get_rng_state()
+    return model.eval(), x, y, torch.get_rng_state()
 
 
 def trained(dtype: torch.dtype = torch.float32):
@@ -491,7 +491,7 @@ def wide():
         nn.Linear(2, 80), nn.Tanh(), nn.Linear(80, 60), nn.Tanh(), nn.Linear(60, 3)
     )
 
-    return model, x, y
+    return model.eval(), x, y
 
 
 def test_print_shows_the_per_block_map():
@@ -610,15 +610,37 @@ def test_unmatched_block_raises_before_data():
     assert ld.pulled == 1
 
 
-def test_default_with_weighted_batches_avoids_kfac():
+def test_default_with_weighted_batches_picks_kfac_as_without():
+    """Weighted batches get the methods unweighted ones do, KFAC on the large hidden block.
+    Integer weights give the precision of each example repeated that many times."""
+
     model, x, y = wide()
-    w = torch.linspace(0.5, 1.5, x.shape[0])
+    model, x = model.double(), x.double()
+    w = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64).repeat(30)
     data = [lk.Batch(x[i : i + 30], y[i : i + 30], w[i : i + 30]) for i in range(0, 90, 30)]
-    post = lk.laplace(
-        model, data, likelihood=lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None
+    kwargs = dict(likelihood=lk.Categorical(), subset=lk.subsets.all, hyper_tuner=None)
+
+    post = lk.laplace(model, data, **kwargs)
+    plain = lk.laplace(model, loader(x, y), **kwargs)
+
+    assert repr(post).splitlines()[2] == repr(plain).splitlines()[2]
+    assert isinstance(post.curvature.blocks["2"], lk.core.KronEigenbasis)
+
+    # An independent reference: each example repeated w times, unweighted.
+    reps = w.long()
+    repeated = lk.laplace(
+        model, loader(x.repeat_interleave(reps, 0), y.repeat_interleave(reps, 0)), **kwargs
     )
 
-    assert "('2',): DiagGGN()" in repr(post)
+    assert float(post.n_data) == float(repeated.n_data) == 180.0
+
+    for b, n in (("0", 240), ("2", 4860), ("4", 183)):
+        eye = torch.eye(n, dtype=torch.float64)
+        got = torch.stack([post.curvature.blocks[b].mv(e) for e in eye], dim=1)
+        want = torch.stack([repeated.curvature.blocks[b].mv(e) for e in eye], dim=1)
+
+        torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-10)
+
     assert lk.predict(post, x).probs.shape == (90, 3)
 
 
@@ -1891,6 +1913,49 @@ class _Routed(nn.Module):
         return out
 
 
+class _RoutedWide(nn.Module):
+    """A wide trunk and two experts, too big for the dense GGN: an example with a positive
+    first input goes to `a`, the others to `b`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inp = nn.Linear(3, 2100)
+        self.a = nn.Linear(2100, 2)
+        self.b = nn.Linear(2100, 2)
+
+    def forward(self, x):
+        z = torch.tanh(self.inp(x))
+        out = torch.zeros(x.shape[0], 2)
+        to_a = x[:, 0] > 0
+
+        if to_a.any():
+            out = out.index_put((to_a.nonzero().squeeze(-1),), self.a(z[to_a]))
+
+        if (~to_a).any():
+            out = out.index_put(((~to_a).nonzero().squeeze(-1),), self.b(z[~to_a]))
+
+        return out
+
+
+def test_default_on_routed_experts_uses_no_hooks():
+    """The probe's examples all go to `a`, so `a` looks like a plain layer, but a later
+    batch sends only some examples there. `b` never ran on the probe, which marks the
+    routing: the default hooks nothing, and the fit runs to the end."""
+
+    torch.manual_seed(0)
+    model = _RoutedWide().eval()
+    x = torch.randn(64, 3)
+    x[:8, 0] = 1.0
+    y = torch.randint(0, 2, (64,))
+    data = [(x[i : i + 16], y[i : i + 16]) for i in range(0, 64, 16)]
+
+    with pytest.warns(UserWarning, match=r"routing"):
+        post = lk.laplace(model, data, likelihood=lk.Categorical(), subset=lk.subsets.all)
+
+    assert "KFAC" not in repr(post)
+    assert post.n_data == 64
+
+
 def test_routed_experts_warn_not_raise():
     """The probe's two examples go to `a` only, but the rest of the data reaches `b`."""
 
@@ -2243,7 +2308,7 @@ def test_default_fits_an_explicit_subset_with_a_disconnected_head():
 
     with pytest.warns(UserWarning, match=r"don't depend on .*aux\.weight"):
         post = lk.laplace(
-            _SegAux(),
+            _SegAux().eval(),
             [batch],
             lk.Categorical(class_dim=1),
             subset=lk.subsets.all,

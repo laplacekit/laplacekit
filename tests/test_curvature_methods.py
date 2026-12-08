@@ -402,11 +402,11 @@ def test_per_block_is_differentiable_in_params():
 
 
 def test_per_block_requires_merges_members():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     req = core.per_block({"0": KFAC(), "*": DiagGGN()}).requires
 
-    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv2d) and not req.weights
+    assert req.vjp and req.vmap and req.hooks == (nn.Linear, nn.Conv2d) and req.weights
 
 
 class _TwoPass:
@@ -452,7 +452,7 @@ def test_per_block_member_returning_one_operator():
 
 
 def test_default_choice():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 600), nn.Tanh())
@@ -553,8 +553,18 @@ def test_default_groups_give_the_per_block_precision():
 
 
 def test_default_skips_kfac_for_a_bias_only_block():
-    hooked = Capabilities(vjp=True, vmap=True, hooked_types={"fc": nn.Linear})
-    no_vmap = Capabilities(hooked_types={"fc": nn.Linear})
+    hooked = Capabilities(
+        vjp=True,
+        vmap=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
+    no_vmap = Capabilities(
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
     bias = {"fc.bias": torch.zeros(DENSE_MAX_PARAMS + 1)}
 
     assert _chosen(bias, hooked) == {"fc": DiagGGN()}
@@ -591,33 +601,151 @@ def _hooked_mlp():
     return params, caps
 
 
-@pytest.mark.parametrize(
-    "lik",
-    [
-        _Custom(),
-        Categorical(ignore_index=255),
-        None,
-    ],
-    ids=["custom", "ignore-index", "weighted"],
-)
-def test_default_skips_kfac_when_kfac_cannot_fit(lik):
-    from laplacekit.curvlinops import KFAC
+def test_default_skips_kfac_when_kfac_cannot_fit():
+    from laplacekit.kfac import KFAC
 
     params, caps = _hooked_mlp()
-    weighted = lik is None
-    got = default(
-        params, caps, likelihood=Gaussian(sigma=1.0) if weighted else lik, weighted=weighted
-    )
+    got = default(params, caps, likelihood=_Custom())
 
-    fisher = "exact" if lik is None or isinstance(lik, core.HasOutputHessian) else "mc"
-
-    assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher=fisher), "2": DiagGGN(fisher=fisher)}
+    assert got.by_block(["0", "2"]) == {"0": DenseGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
     assert _chosen(params, caps, likelihood=Gaussian(sigma=1.0))["2"] == KFAC()
     assert _chosen(params, caps)["2"] == KFAC()  # no likelihood: as before
 
 
+def test_default_picks_kfac_for_weighted_batches_as_without():
+    """KFAC weighs the examples, so weights don't change the default on layers that see
+    one row per example."""
+
+    from laplacekit.kfac import KFAC
+
+    params, caps = _hooked_mlp()
+    lik = Gaussian(sigma=1.0)
+
+    assert _chosen(params, caps, likelihood=lik, weighted=True) == {
+        "0": DenseGGN(),
+        "2": KFAC(),
+    }
+    assert _chosen(params, caps, likelihood=lik, weighted=True) == _chosen(
+        params, caps, likelihood=lik
+    )
+
+
+def test_default_skips_kfac_where_calls_or_rows_are_unknown():
+    """Capabilities without the call or row counts (a 1.4 file): KFAC could only find out
+    at the first batch whether hessiankit takes the layer, so the default skips it."""
+
+    from laplacekit.kfac import KFAC
+
+    params, caps = _hooked_mlp()
+
+    assert _chosen(params, caps)["2"] == KFAC()
+
+    for missing in ({"hooked_calls": {}}, {"hooked_rows": {}}, {"hooked_rows": {"0": 1}}):
+        assert _chosen(params, lk.replace(caps, **missing))["2"] == DiagGGN()
+
+
+def _masked_choice(model: nn.Module, x: Tensor, y: Tensor, **replace):
+    """The default's method per block for `Categorical(class_dim=1, ignore_index=255)` with
+    vjp but no vmap (so no `DenseGGN`), on capabilities probed from `model`."""
+
+    lik = Categorical(class_dim=1, ignore_index=255)
+    model = model.double().eval()
+    caps = core.probe(ModelFn.from_module(model), lik, Batch(x, y))
+    caps = lk.replace(caps, vmap=False, **replace)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+
+    return caps, _chosen(params, caps, likelihood=lik)
+
+
+def _segmenter() -> tuple[nn.Module, Tensor, Tensor]:
+    """A 3x3 convolution on 4x4 images, then a stride-2 1x1 head: logits [N, 3, 2, 2]."""
+
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1, stride=2))
+    x = torch.randn(4, 2, 4, 4, dtype=torch.float64)
+    y = torch.randint(0, 3, (4, 2, 2))
+    y[0, 1, 1] = 255
+
+    return net, x, y
+
+
+def test_default_picks_kfac_for_a_masked_likelihood_where_positions_match():
+    from laplacekit.kfac import KFAC
+
+    # One position per layer and per output: a mask leaves examples out.
+    torch.manual_seed(0)
+    mlp = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 3))
+    x, y = torch.randn(4, 3, dtype=torch.float64), torch.tensor([0, 255, 2, 1])
+    caps, got = _masked_choice(mlp, x, y)
+
+    assert caps.output_positions == 1 and dict(caps.hooked_positions) == {"0": 1, "2": 1}
+    assert got == {"0": KFAC(), "2": KFAC()}
+
+    # The output's positions on every layer: a mask leaves positions out.
+    net = nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1))
+    x, y = torch.randn(4, 2, 3, 3, dtype=torch.float64), torch.randint(0, 3, (4, 3, 3))
+    caps, got = _masked_choice(net, x, y)
+
+    assert caps.output_positions == 9 and dict(caps.hooked_positions) == {"0": 9, "2": 9}
+    assert got == {"0": KFAC(), "2": KFAC()}
+
+    # Above MAX_DENSE_EVENT: the sampled KFAC.
+    _, got = _masked_choice(net, x, y, event_size=core.MAX_DENSE_EVENT + 1)
+
+    assert got == {"0": KFAC(fisher="mc"), "2": KFAC(fisher="mc")}
+
+
+def test_default_skips_kfac_for_a_masked_layer_whose_positions_differ():
+    """The layer before a stride-2 head has more positions than the output: it gets today's
+    method, and the head, with the output's positions, gets KFAC."""
+
+    from laplacekit.kfac import KFAC
+
+    caps, got = _masked_choice(*_segmenter())
+
+    assert caps.output_positions == 4 and dict(caps.hooked_positions) == {"0": 16, "2": 4}
+    assert got == {"0": DiagGGN(fisher="mc"), "2": KFAC()}
+
+
+def test_default_skips_kfac_for_a_masked_likelihood_with_unknown_positions():
+    """Capabilities without positions (a 1.4 file): today's choice, since KFAC would only
+    find out at the batch whether the mask reaches each layer."""
+
+    _, got = _masked_choice(*_segmenter(), hooked_positions={}, output_positions=None)
+
+    assert got == {"0": DiagGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
+
+    # Either one missing is enough.
+    _, got = _masked_choice(*_segmenter(), output_positions=None)
+
+    assert got == {"0": DiagGGN(fisher="mc"), "2": DiagGGN(fisher="mc")}
+
+    _, got = _masked_choice(*_segmenter(), hooked_positions={"0": 16})
+
+    assert got["2"] == DiagGGN(fisher="mc")
+
+
+def test_default_picks_kfac_for_a_weighted_masked_fit_as_without():
+    """Weights don't change the choice for a likelihood that can mask: KFAC where the
+    positions match."""
+
+    from laplacekit.kfac import KFAC
+
+    net, x, y = _segmenter()
+    lik = Categorical(class_dim=1, ignore_index=255)
+    net = net.double().eval()
+    caps = lk.replace(core.probe(ModelFn.from_module(net), lik, Batch(x, y)), vmap=False)
+    params = {k: v.detach() for k, v in net.named_parameters()}
+
+    for likelihood in (lik, Categorical(class_dim=1)):
+        weighted = _chosen(params, caps, likelihood=likelihood, weighted=True)
+
+        assert weighted == _chosen(params, caps, likelihood=likelihood)
+        assert weighted["2"] == KFAC()
+
+
 def test_kfac_supports_is_what_init_checks():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     assert KFAC.supports(Categorical()) and KFAC.supports(Gaussian(sigma=1.0))
     assert KFAC.supports(Categorical(class_dim=1))
@@ -635,10 +763,12 @@ def test_kfac_supports_is_what_init_checks():
         Categorical(class_dim=1),
         Gaussian(sigma=1.0),
         lk.replace(Gaussian(), sigma=torch.as_tensor(torch.tensor(0.3))),
+        Categorical(ignore_index=255),
     ):
+        assert KFAC.supports(lik, caps, params)
         init(lik)
 
-    for lik in (_Custom(), Categorical(ignore_index=255)):
+    for lik in (_Custom(),):
         assert not KFAC.supports(lik)
 
         with pytest.raises(core.CapabilityError):
@@ -707,12 +837,14 @@ def _big_event(event: int) -> Capabilities:
         vjp=True,
         vmap=True,
         hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
         event_size=event,
     )
 
 
 def test_default_uses_sampled_methods_above_max_dense_event():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params = {
         "fc.weight": torch.zeros(3, 2),
@@ -733,13 +865,18 @@ def test_default_uses_sampled_methods_above_max_dense_event():
     }
 
     # vjp without vmap: neither exact method.
-    vjp_only = Capabilities(vjp=True, hooked_types={"fc": nn.Linear})
+    vjp_only = Capabilities(
+        vjp=True,
+        hooked_types={"fc": nn.Linear},
+        hooked_calls={"fc": 1},
+        hooked_rows={"fc": 1},
+    )
 
     assert _chosen(params, vjp_only) == {"fc": KFAC(), "emb": DiagGGN(fisher="mc")}
 
-    # KFAC can't take weights: the dense MC Fisher on both small blocks.
+    # KFAC weighs the examples: weights change nothing.
     assert _chosen(params, _big_event(big), weighted=True) == {
-        "fc": DenseGGN(fisher="mc"),
+        "fc": KFAC(fisher="mc"),
         "emb": DenseGGN(fisher="mc"),
     }
 
@@ -800,7 +937,7 @@ def test_front_door_picks_sampled_kfac_for_a_large_output():
     import laplacekit as lk
 
     torch.manual_seed(0)
-    model = _Repeat(1500)
+    model = _Repeat(1500).eval()
     x = torch.randn(8, 2)
     y = torch.randint(0, 4500, (8,))
     post = lk.laplace(
@@ -1201,7 +1338,7 @@ def test_dense_mc_on_a_large_event_fits(vmapped, monkeypatch):
 
 def test_dense_mc_on_a_large_event_through_the_front_door():
     torch.manual_seed(0)
-    model = _Repeat(1500)
+    model = _Repeat(1500).eval()
     x = torch.randn(8, 2)
     y = torch.randint(0, 4500, (8,))
     post = lk.laplace(
@@ -1231,7 +1368,7 @@ def test_mc_samples_must_be_positive(method):
 
 
 def test_default_skips_kfac_on_selection():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(3, 8), nn.Tanh(), nn.Linear(8, 600), nn.Tanh())
@@ -2198,7 +2335,7 @@ def _template_toy(dtype: torch.dtype):
     """A two-layer net with a bias-less last layer, a Gaussian likelihood and targets."""
 
     torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 2, bias=False)).to(dtype)
+    model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 2, bias=False)).to(dtype).eval()
     lik = lk.replace(Gaussian(), sigma=torch.as_tensor(torch.tensor(0.5, dtype=dtype)))
     x = torch.randn(12, 3, dtype=dtype)
     y = torch.randn(12, 2, dtype=dtype)
@@ -2211,7 +2348,7 @@ def _template_toy(dtype: torch.dtype):
 
 
 def _kfac():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     return KFAC()
 
@@ -2240,11 +2377,15 @@ def _signature(op):
     return core.tree_map(leaf, op)
 
 
-# Every method in float32; the other dtypes on representatives. Curvlinops (KFAC) and
-# the Nystrom sketch (LowRankGGN) run in float32 or float64 only.
+# Every method in float32; the other dtypes on representatives. The Nystrom sketch
+# (LowRankGGN) runs in float32 or float64 only.
 TEMPLATE_CASES = [(name, torch.float32) for name in TEMPLATED]
 TEMPLATE_CASES += [("DiagGGN", torch.float64), ("KFAC", torch.float64)]
-TEMPLATE_CASES += [("DiagGGN", torch.bfloat16), ("DenseGGN-joint", torch.bfloat16)]
+TEMPLATE_CASES += [
+    ("DiagGGN", torch.bfloat16),
+    ("DenseGGN-joint", torch.bfloat16),
+    ("KFAC", torch.bfloat16),
+]
 
 
 @pytest.mark.parametrize(("name", "dtype"), TEMPLATE_CASES, ids=str)
@@ -2298,12 +2439,19 @@ def test_kfac_template_keeps_the_kronecker_factors():
 
 
 def test_default_skips_kfac_for_a_block_the_outputs_do_not_reach():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     params = {"fc.weight": torch.zeros(3, 2), "aux.weight": torch.zeros(1, 2)}
     hooked = {"fc": nn.Linear, "aux": nn.Linear}
     big = core.MAX_DENSE_EVENT + 1
-    caps = Capabilities(vjp=True, hooked_types=hooked, connected=frozenset({"fc.weight"}))
+    ones = dict.fromkeys(hooked, 1)
+    caps = Capabilities(
+        vjp=True,
+        hooked_types=hooked,
+        hooked_calls=ones,
+        hooked_rows=ones,
+        connected=frozenset({"fc.weight"}),
+    )
 
     assert _chosen(params, caps) == {"fc": KFAC(), "aux": DiagGGN(fisher="mc")}
 
@@ -2320,7 +2468,7 @@ def test_default_skips_kfac_for_a_block_the_outputs_do_not_reach():
 
 
 def test_kfac_init_refuses_parameters_the_outputs_do_not_reach():
-    from laplacekit.curvlinops import KFAC
+    from laplacekit.kfac import KFAC
 
     model = nn.Sequential(nn.Linear(3, 2))
     params = {k: v.detach() for k, v in model.named_parameters()}
@@ -2331,3 +2479,756 @@ def test_kfac_init_refuses_parameters_the_outputs_do_not_reach():
 
     with pytest.raises(core.CapabilityError, match=r"(?s)'0\.weight'.*DiagGGN\(fisher='mc'\)"):
         KFAC().init(params, ctx)
+
+
+# --- DiagGGN through hessiankit ------------------------------------------------------------
+
+
+class _Mixed(nn.Module):
+    """A root parameter and a Linear: the root block takes the autograd path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+        self.shift = nn.Parameter(torch.randn(3))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x) + self.shift
+
+
+def _hooked_net(net: str):
+    """A float64 model in eval mode, a Categorical, inputs and labels."""
+
+    torch.manual_seed(0)
+
+    if net == "mlp":
+        model = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3))
+        x, y = torch.randn(12, 4), torch.randint(0, 3, (12,))
+    elif net == "cnn":
+        model = nn.Sequential(
+            nn.Conv2d(2, 4, 3, padding=1),
+            nn.Tanh(),
+            nn.Conv2d(4, 4, 3, stride=2, groups=2),
+            nn.Flatten(),
+            nn.Linear(16, 3),
+        )
+        x, y = torch.randn(12, 2, 6, 6), torch.randint(0, 3, (12,))
+    elif net == "seq":
+        model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3))
+        x, y = torch.randn(12, 5, 4), torch.randint(0, 3, (12, 5))
+    else:
+        model = _Mixed()
+        x, y = torch.randn(12, 4), torch.randint(0, 3, (12,))
+
+    return model.double().eval(), Categorical(), x.double(), y
+
+
+def _probed(model, lik, x, y, fn=None):
+    """A fit context with the probe's capabilities, and the params."""
+
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    fn = ModelFn.from_module(model) if fn is None else fn
+    caps = core.probe(fn, lik, Batch(x, y), params=params)
+
+    return FitContext(fn, lik, Layout.by_module(params), caps), params
+
+
+def _split(x, y, k: int = 3, weights=None):
+    n = x.shape[0] // k
+    w = (lambda i: None) if weights is None else (lambda i: weights[i * n : (i + 1) * n])
+
+    return [Batch(x[i * n : (i + 1) * n], y[i * n : (i + 1) * n], w(i)) for i in range(k)]
+
+
+def _autograd(opts):
+    """Today's implementation, which runs on every block."""
+
+    if opts.get("fisher") == "empirical":
+        return curvature._DiagEmpirical()
+
+    return curvature._DiagJacobian(output_hessian="observed" if opts.get("observed") else "exact")
+
+
+def _assert_same_diag(got, want):
+    assert list(got.blocks) == list(want.blocks)
+
+    for b in want.blocks:
+        torch.testing.assert_close(
+            got.blocks[b].diagonal(), want.blocks[b].diagonal(), rtol=1e-10, atol=1e-13
+        )
+
+
+@pytest.fixture
+def hk_blocks(monkeypatch):
+    """The blocks each hessiankit call computes, in call order."""
+
+    import laplacekit._hessiankit as hk_adapter
+
+    calls: list[tuple[str, ...]] = []
+    run = hk_adapter.run
+
+    def spy(*args, **kwargs):
+        calls.append(tuple(kwargs["blocks"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(hk_adapter, "run", spy)
+
+    return calls
+
+
+_HOOKED = {"mlp": ("0", "2"), "cnn": ("0", "2", "4"), "seq": ("0", "2"), "mixed": ("lin",)}
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+@pytest.mark.parametrize("net", ["mlp", "cnn", "seq", "mixed"])
+def test_hooked_diag_equals_autograd(opts, net, hk_blocks):
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(**opts)
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert set(hk_blocks) == {_HOOKED[net]}
+    _assert_same_diag(got, want)
+
+
+@pytest.mark.parametrize("net", ["mlp", "cnn", "seq"])
+def test_hooked_diag_equals_the_dense_ggn(net, hk_blocks):
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y)))
+
+    assert hk_blocks
+
+    for b, s in block_slices(ctx, names).items():
+        torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)
+
+
+class _Twice(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 4)
+        self.out = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.out(torch.tanh(self.lin(torch.tanh(self.lin(x)))))
+
+
+def test_hooked_diag_routes_by_probe(hk_blocks):
+    """A Linear called twice, rows that aren't one per example, capabilities without the
+    hooked fields (a 1.4 file) or no probe: those blocks take the autograd path."""
+
+    torch.manual_seed(0)
+    model = _Twice().double().eval()
+    lik, x, y = Categorical(), torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    want = _autograd({}).finalize(fold(_autograd({}), params, ctx, bs))
+
+    assert curvature._hooked_blocks(ctx) == ("out",)
+    _assert_same_diag(DiagGGN().finalize(fold(DiagGGN(), params, ctx, bs)), want)
+    assert set(hk_blocks) == {("out",)}
+
+    old = lk.replace(ctx.caps, hooked_calls={}, hooked_ndim={}, hooked_positions={}, hooked_rows={})
+    pairs = lk.replace(ctx.caps, hooked_rows={"lin": 2, "out": 2})
+    unknown = lk.replace(ctx.caps, connected=None)
+
+    for caps in (old, pairs, unknown, Capabilities(vjp=True, vmap=True)):
+        c = dataclasses.replace(ctx, caps=caps)
+        hk_blocks.clear()
+
+        assert curvature._hooked_blocks(c) == ()
+        _assert_same_diag(DiagGGN().finalize(fold(DiagGGN(), params, c, bs)), want)
+        assert hk_blocks == []
+
+
+def test_hooked_diag_skips_tied_and_partial_blocks():
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 4), nn.Tanh(), nn.Linear(4, 3))
+    model[2].weight = model[0].weight
+    model = model.double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    fn = ModelFn.from_module(model)
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    caps = core.probe(fn, Categorical(), Batch(x, y), params=params)
+    ctx = FitContext(fn, Categorical(), Layout.by_module(params), caps)
+
+    # "0.weight" is tied to "2.weight"; block "2" holds only its bias.
+    assert "0.weight" in caps.tied and list(ctx.layout.blocks["2"]) == ["2.bias"]
+    assert curvature._hooked_blocks(ctx) == ("4",)
+    _assert_same_diag(
+        DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y))),
+        _autograd({}).finalize(fold(_autograd({}), params, ctx, _split(x, y))),
+    )
+
+    # A block without its weight in the subset.
+    bias_only = {"4.bias": params["4.bias"], "0.weight": params["0.weight"]}
+    c = FitContext(fn, Categorical(), Layout.by_module(bias_only), caps)
+
+    assert curvature._hooked_blocks(c) == ()
+
+
+def test_hooked_diag_weights_and_masks(hk_blocks):
+    """Weighted batches with void labels, on sequence logits and on a segmentation head
+    behind a strided convolution, equal the autograd path."""
+
+    torch.manual_seed(0)
+    seq = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).double().eval()
+    xs, ys = torch.randn(12, 5, 4, dtype=torch.float64), torch.randint(0, 3, (12, 5))
+    ys[0, 1] = ys[3, :] = ys[7, 4] = -100
+
+    seg = nn.Sequential(nn.Conv2d(2, 4, 3, stride=2, padding=1), nn.Tanh(), nn.Conv2d(4, 3, 1))
+    seg = seg.double().eval()
+    xg, yg = torch.randn(12, 2, 6, 6, dtype=torch.float64), torch.randint(0, 3, (12, 3, 3))
+    yg[1, 0, 2] = yg[4] = yg[9, 1, :] = 255
+
+    cases = [
+        (seq, Categorical(ignore_index=-100), xs, ys),
+        (seg, Categorical(class_dim=1, ignore_index=255), xg, yg),
+    ]
+    weights = torch.rand(12, dtype=torch.float64) + 0.5
+
+    for model, lik, x, y in cases:
+        ctx, params = _probed(model, lik, x, y)
+        bs = _split(x, y, weights=weights)
+
+        for opts in ({}, {"observed": True}, {"fisher": "empirical"}):
+            hk_blocks.clear()
+            method = DiagGGN(**opts)
+            got = fold(method, params, ctx, bs)
+            want = fold(_autograd(opts), params, ctx, bs)
+
+            assert hk_blocks and torch.equal(got.weight, want.weight)
+            _assert_same_diag(method.finalize(got), _autograd(opts).finalize(want))
+
+
+def test_hooked_functional_reuse_raises():
+    """A weight also used outside its layer's call: hessiankit's check names the layer."""
+
+    class Reuse(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+
+            self.lin = nn.Linear(4, 3)
+
+        def forward(self, x: Tensor) -> Tensor:
+            return self.lin(x) + x @ self.lin.weight.T
+
+    torch.manual_seed(0)
+    model = Reuse().double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, Categorical(), x, y)
+
+    with pytest.raises(lk.CapabilityError, match=r"DiagGGN: lin\.weight: .*outside lin's call"):
+        fold(DiagGGN(), params, ctx, _split(x, y))
+
+
+def test_modelfn_transform_included_diag(hk_blocks):
+    """A transform in the `ModelFn`'s forward is part of the model hessiankit sees."""
+
+    model, lik, x, y = _hooked_net("mlp")
+
+    def scaled(p, xb):
+        return 2.0 * torch.func.functional_call(model, p, (xb,)) - 1.0
+
+    ctx, params = _probed(model, lik, x, y, fn=ModelFn(scaled, model))
+    full, names = exact_ggn(ctx, params, x)
+    op = DiagGGN().finalize(fold(DiagGGN(), params, ctx, _split(x, y)))
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    for b, s in block_slices(ctx, names).items():
+        torch.testing.assert_close(op.blocks[b].diagonal(), full.diagonal()[s], rtol=1e-10, atol=0)
+
+
+def test_hooked_diag_at_params_other_than_the_module_s():
+    """The fit's params, not the module's own, for hooked and autograd blocks alike."""
+
+    model, lik, x, y = _hooked_net("mixed")
+    ctx, params = _probed(model, lik, x, y)
+    moved = {k: v + 0.3 for k, v in params.items()}
+    bs = _split(x, y)
+
+    got = DiagGGN().finalize(fold(DiagGGN(), moved, ctx, bs))
+    want = _autograd({}).finalize(fold(_autograd({}), moved, ctx, bs))
+
+    _assert_same_diag(got, want)
+
+
+def test_hooked_diag_is_differentiable_by_hand():
+    """D8: a by-hand fit is differentiable in the params, as the autograd path is."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grads(method):
+        p = {k: v.clone().requires_grad_() for k, v in params.items()}
+        stat = fold(method, p, ctx, bs)
+        total = sum((v * torch.arange(v.numel(), dtype=v.dtype)).sum() for v in stat.sum.values())
+
+        return torch.autograd.grad(total, list(p.values()))
+
+    for g, w in zip(grads(DiagGGN()), grads(_autograd({})), strict=True):
+        torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
+
+
+class _RoutedPair(nn.Module):
+    """Two experts: an example with a positive first input goes to `a`, the others to `b`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.a = nn.Linear(4, 3)
+        self.b = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        out = x.new_zeros(x.shape[0], 3)
+        to_a = x[:, 0] > 0
+
+        if to_a.any():
+            out = out.index_put((to_a.nonzero().squeeze(-1),), self.a(x[to_a]))
+
+        if (~to_a).any():
+            out = out.index_put(((~to_a).nonzero().squeeze(-1),), self.b(x[~to_a]))
+
+        return out
+
+
+def test_hooked_diag_hooks_nothing_when_a_fitted_layer_never_ran(hk_blocks):
+    """`b` never ran on the probe's examples: the model routes, so every block takes the
+    autograd path, with the same numbers."""
+
+    torch.manual_seed(0)
+    model = _RoutedPair().double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    x[:2, 0] = 1.0
+    ctx, params = _probed(model, Categorical(), x[:2], y[:2])
+    bs = _split(x, y)
+    opts = {"fisher": "empirical"}
+
+    assert "b" not in ctx.caps.module_order
+
+    got = DiagGGN(**opts).finalize(fold(DiagGGN(**opts), params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert not hk_blocks
+    _assert_same_diag(got, want)
+
+
+class _Scaled(nn.Module):
+    """`s * lin(x)`: the Linear's diagonal depends on the scalar `s`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+        self.s = nn.Parameter(torch.tensor(1.5))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.s * self.lin(x)
+
+
+def test_hooked_diag_is_differentiable_in_a_param_of_another_block(hk_blocks):
+    """D8: the hooked block's diagonal keeps its graph to a fitted param outside the
+    block, even when the block's own params don't require grad."""
+
+    torch.manual_seed(0)
+    model = _Scaled().double().eval()
+    lik = Categorical()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grad_in_s(method):
+        p = dict(params)
+        p["s"] = params["s"].clone().requires_grad_()
+        stat = fold(method, p, ctx, bs)
+
+        return torch.autograd.grad(stat.sum["lin"].sum(), p["s"])[0]
+
+    got = grad_in_s(DiagGGN())
+
+    assert ("lin",) in hk_blocks
+    torch.testing.assert_close(got, grad_in_s(_autograd({})), rtol=1e-9, atol=1e-12)
+
+
+class _Squeezed(nn.Module):
+    """A Linear to one output, squeezed: the outputs are `[N]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x).squeeze(-1)
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+def test_hooked_diag_on_outputs_of_one_entry_per_example(opts, hk_blocks):
+    torch.manual_seed(0)
+    model = _Squeezed().double().eval()
+    lik = lk.replace(Gaussian(), sigma=torch.tensor(0.5, dtype=torch.float64))
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randn(12, dtype=torch.float64)
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(**opts)
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    assert ("lin",) in hk_blocks
+    _assert_same_diag(got, want)
+
+
+def test_hooked_empirical_diag_of_a_batch_whose_log_prob_skips_the_outputs(hk_blocks):
+    """A `from_log_prob` callback that skips the outputs on a batch has a zero score
+    there, as on the autograd path."""
+
+    from laplacekit.likelihoods import from_log_prob
+
+    def lp(f: Tensor, y: Tensor) -> Tensor:
+        return (f * y).sum(-1) if bool(y.any()) else y.sum(-1)
+
+    lik = from_log_prob(lp)
+    model, _, x, _ = _hooked_net("mlp")
+    y = torch.randn(12, 3, dtype=torch.float64)
+    y[8:] = 0
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(fisher="empirical")
+
+    got = method.finalize(fold(method, params, ctx, bs))
+    want = _autograd({"fisher": "empirical"}).finalize(
+        fold(_autograd({"fisher": "empirical"}), params, ctx, bs)
+    )
+
+    assert hk_blocks
+    _assert_same_diag(got, want)
+
+
+class _Unsqueezed(nn.Module):
+    """A Linear on `[1, N, D]`: its dim 0 is fixed at 1, whatever the batch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.lin = nn.Linear(4, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.lin(x.unsqueeze(0)).squeeze(0)
+
+
+def test_hooked_diag_probed_on_one_example_refuses_a_fixed_dim_0():
+    """A one-example probe can't tell `[1, N, D]` from `[N, 1, D]`. On a larger batch,
+    hessiankit sees 1 row for N examples and the fit raises, naming the layer."""
+
+    torch.manual_seed(0)
+    model = _Unsqueezed().double().eval()
+    lik = Categorical()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randint(0, 3, (12,))
+    ctx, params = _probed(model, lik, x[:1], y[:1])
+
+    with pytest.raises(lk.CapabilityError, match=r"DiagGGN: lin"):
+        fold(DiagGGN(), params, ctx, _split(x, y))
+
+
+def _masked_seq():
+    model, _, x, y = _hooked_net("seq")
+    y = y.clone()
+    y[0, 1] = y[3, :] = y[7, 4] = -100
+
+    return model, Categorical(ignore_index=-100), x, y
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}, {"fisher": "empirical"}])
+@pytest.mark.parametrize("case", ["seq", "masked"])
+def test_hooked_diag_is_differentiable_on_positions(opts, case):
+    """D8 on sequence logits, masked or not: finite gradients equal to the autograd path's.
+
+    The observed Hessian of several positions has repeated (zero) eigenvalues, so its
+    factors must not come from an eigendecomposition."""
+
+    model, lik, x, y = _hooked_net("seq") if case == "seq" else _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+
+    def grads(method):
+        p = {k: v.clone().requires_grad_() for k, v in params.items()}
+        stat = fold(method, p, ctx, bs)
+        total = sum((v * torch.arange(v.numel(), dtype=v.dtype)).sum() for v in stat.sum.values())
+
+        return torch.autograd.grad(total, list(p.values()))
+
+    for g, w in zip(grads(DiagGGN(**opts)), grads(_autograd(opts)), strict=True):
+        assert torch.isfinite(g).all()
+        torch.testing.assert_close(g, w, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_hooked_diag_float32_matches_autograd(observed):
+    model, lik, x, y = _masked_seq()
+    model = model.float()
+    x = x.float()
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    opts = {"observed": observed}
+
+    got = DiagGGN(**opts).finalize(fold(DiagGGN(**opts), params, ctx, bs))
+    want = _autograd(opts).finalize(fold(_autograd(opts), params, ctx, bs))
+
+    for b in want.blocks:
+        torch.testing.assert_close(
+            got.blocks[b].diagonal(), want.blocks[b].diagonal(), rtol=1e-5, atol=1e-7
+        )
+
+
+@pytest.mark.parametrize("opts", [{}, {"observed": True}])
+def test_hooked_diag_chunks_the_output_factors(opts, hk_blocks):
+    """The factors are bounded in bytes: `chunk_bytes` sets how many output entries go
+    into each hessiankit run, and the chunks add up to the unchunked diagonal."""
+
+    model, lik, x, y = _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    batch = _split(x, y, k=1)
+    fisher = "empirical" if opts.get("fisher") else "exact"
+    observed = bool(opts.get("observed"))
+    whole = curvature._DiagSplit(fisher=fisher, observed=observed)
+
+    want = whole.finalize(fold(whole, params, ctx, batch))
+    assert len(hk_blocks) == 1
+
+    # One output entry (5 positions x 3 classes = 15 per example) is 12 x 15 float64
+    # numbers per factor; exact has one factor per entry, observed two.
+    per_entry = (2 if observed else 1) * 12 * 15 * 8
+
+    for entries, runs in ((1, 15), (4, 4), (15, 1), (100, 1)):
+        hk_blocks.clear()
+        method = curvature._DiagSplit(
+            fisher=fisher, observed=observed, chunk_bytes=entries * per_entry
+        )
+        _assert_same_diag(method.finalize(fold(method, params, ctx, batch)), want)
+
+        assert len(hk_blocks) == runs
+
+    # Below one entry's bytes, each run still takes one entry.
+    hk_blocks.clear()
+    tiny = curvature._DiagSplit(fisher=fisher, observed=observed, chunk_bytes=1)
+    _assert_same_diag(tiny.finalize(fold(tiny, params, ctx, batch)), want)
+    assert len(hk_blocks) == 15
+
+
+@pytest.mark.parametrize("sigma", [1e-12, 1e12])
+def test_hooked_observed_diag_at_extreme_scales_in_float32(sigma, hk_blocks):
+    """The signed factors are scaled without squaring H e_c, which would overflow or
+    underflow in float32 here; they match the float64 autograd path."""
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).double().eval()
+    x, y = torch.randn(12, 4, dtype=torch.float64), torch.randn(12, 3, dtype=torch.float64)
+    lik = Gaussian(sigma=sigma)
+
+    ctx, params = _probed(model, lik, x, y)
+    ref = _autograd({"observed": True})
+    want = torch.cat(list(fold(ref, params, ctx, _split(x, y, k=1)).sum.values()))
+
+    model = model.float()
+    ctx, params = _probed(model, lik, x.float(), y.float())
+    method = DiagGGN(observed=True)
+    got = torch.cat(list(fold(method, params, ctx, _split(x.float(), y.float(), k=1)).sum.values()))
+
+    assert hk_blocks and torch.isfinite(got).all()
+    assert float((got.double() - want).abs().max() / want.abs().max()) < 1e-5
+
+
+# --- DiagGGN(fisher="mc") through hessiankit ------------------------------------------------
+
+
+def _mc_by_hand(model, x, y, weights, generator, mc_samples, ignore_index=None):
+    r"""$\sum_n w_n \frac{1}{S} \sum_s g_{ns}^2$ per parameter, for a Categorical on the last
+    axis, with `torch.func`.
+
+    The draws follow `_DiagSplit`'s documented order: a generator spawned from the batch's,
+    then one `sample` call per draw on the batch's outputs. Masked positions (labels equal
+    to `ignore_index`) drop out of the log-likelihood by hand.
+    """
+
+    params = {k: v.detach() for k, v in model.named_parameters()}
+    f = torch.func.functional_call(model, params, (x,))
+    draws = core.spawn_generator(generator, device=x.device)
+    ys = [core.sample(Categorical(), f, generator=draws) for _ in range(mc_samples)]
+    keep = torch.ones(y.shape, dtype=x.dtype) if ignore_index is None else (y != ignore_index)
+    keep = keep.to(x.dtype)
+
+    def lp(p, xi, yi, ki):
+        logits = torch.func.functional_call(model, p, (xi.unsqueeze(0),)).squeeze(0)
+        picked = torch.log_softmax(logits, -1).gather(-1, yi.unsqueeze(-1)).squeeze(-1)
+
+        return (picked * ki).sum()
+
+    w = torch.ones(x.shape[0], dtype=x.dtype) if weights is None else weights
+    out = {k: torch.zeros_like(v) for k, v in params.items()}
+
+    for yd in ys:
+        g = vmap(torch.func.grad(lp), in_dims=(None, 0, 0, 0))(params, x, yd, keep)
+
+        for k in out:
+            wk = w.reshape(-1, *[1] * (g[k].ndim - 1))
+            out[k] = out[k] + (wk * g[k] ** 2).sum(0) / mc_samples
+
+    return out
+
+
+def _flat_sums(ctx, per_param):
+    return {b: ctx.layout.flatten(per_param, b) for b in ctx.layout.blocks}
+
+
+@pytest.mark.parametrize("mc_samples", [1, 3])
+@pytest.mark.parametrize("net", ["mlp", "seq", "masked"])
+def test_hooked_mc_diag_is_per_example_squares(net, mc_samples, hk_blocks):
+    """For a given generator, the hooked MC diagonal is the weighted sum of the squared
+    per-example score gradients at the drawn targets, to round-off. One example weighs 0,
+    and with "masked" some positions and a whole example are void."""
+
+    model, lik, x, y = _masked_seq() if net == "masked" else _hooked_net(net)
+    ignore = -100 if net == "masked" else None
+    ctx, params = _probed(model, lik, x, y)
+    weights = torch.rand(12, dtype=torch.float64) + 0.5
+    weights[5] = 0
+    bs = _split(x, y, weights=weights)
+    method = DiagGGN(fisher="mc", mc_samples=mc_samples)
+
+    got = fold(method, params, ctx, bs)
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    want = {b: torch.zeros_like(s) for b, s in got.sum.items()}
+
+    for i, b in enumerate(bs):
+        ref = _mc_by_hand(model, b.inputs, b.targets, b.weights, _gen(i), mc_samples, ignore)
+
+        for k, v in _flat_sums(ctx, ref).items():
+            want[k] = want[k] + v
+
+    for b in want:
+        torch.testing.assert_close(got.sum[b], want[b], rtol=1e-10, atol=1e-14)
+
+    torch.testing.assert_close(got.weight, weights.sum())
+
+
+def test_hooked_mc_diag_converges_to_the_exact_diagonal(hk_blocks):
+    """The MC Fisher's expectation is the GGN. With N S = 12 * 4000 draws of per-example
+    squares, the relative error of each entry is a few percent at most."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    method = DiagGGN(fisher="mc", mc_samples=4000)
+
+    op = method.finalize(fold(method, params, ctx, [Batch(x, y)]))
+
+    assert set(hk_blocks) == {("0", "2")}
+
+    for b, s in block_slices(ctx, names).items():
+        got, want = op.blocks[b].diagonal(), full.diagonal()[s]
+        m = want > 1e-3
+
+        assert ((got[m] - want[m]).abs() / want[m]).max() < 0.1
+
+
+def test_hooked_mc_diag_is_less_noisy_than_summed_squares():
+    """At S = 1, per-example squares are much closer to the exact diagonal than the square
+    of the batch-summed gradient, averaged over seeds."""
+
+    model, lik, x, y = _hooked_net("mlp")
+    ctx, params = _probed(model, lik, x, y)
+    full, names = exact_ggn(ctx, params, x)
+    want = full.diagonal()
+
+    def error(method):
+        errs = []
+
+        for seed in range(20):
+            stat = method.update(method.init(params, ctx), params, Batch(x, y), _gen(seed), ctx)
+            got = torch.cat([stat.sum[b] for b in ctx.layout.blocks]) / 12
+            errs.append((got - want).norm() / want.norm())
+
+        return torch.stack(errs).mean()
+
+    assert error(DiagGGN(fisher="mc")) < 0.6 * error(curvature._DiagSampled())
+
+
+def test_hooked_mc_diag_routes_other_blocks_to_the_sampled_path(hk_blocks):
+    """On a root parameter, the numbers are `_DiagSampled`'s, seed for seed."""
+
+    model, lik, x, y = _hooked_net("mixed")
+    ctx, params = _probed(model, lik, x, y)
+    bs = _split(x, y)
+    method = DiagGGN(fisher="mc", mc_samples=2)
+    old = curvature._DiagSampled(mc_samples=2)
+
+    got = fold(method, params, ctx, bs)
+    want = fold(old, params, ctx, bs)
+
+    assert set(hk_blocks) == {("lin",)}
+    torch.testing.assert_close(got.sum["<root>"], want.sum["<root>"], rtol=0, atol=0)
+    assert torch.isfinite(got.sum["lin"]).all() and (got.sum["lin"] > 0).any()
+    assert not torch.equal(got.sum["lin"], want.sum["lin"])
+
+
+def test_hooked_mc_diag_is_deterministic_given_the_generator():
+    model, lik, x, y = _hooked_net("seq")
+    ctx, params = _probed(model, lik, x, y)
+    method = DiagGGN(fisher="mc", mc_samples=2)
+
+    def run(seed):
+        return method.update(method.init(params, ctx), params, Batch(x, y), _gen(seed), ctx)
+
+    a, b, c = run(7), run(7), run(8)
+
+    for k in a.sum:
+        assert torch.equal(a.sum[k], b.sum[k])
+
+    assert any(not torch.equal(a.sum[k], c.sum[k]) for k in a.sum)
+
+
+def test_hooked_mc_diag_chunks_the_draws(hk_blocks):
+    """`chunk_bytes` bounds the draws per hessiankit run; the chunks add up to the whole."""
+
+    model, lik, x, y = _masked_seq()
+    ctx, params = _probed(model, lik, x, y)
+    batch = _split(x, y, k=1)
+    whole = curvature._DiagSplit(fisher="mc", mc_samples=5)
+
+    want = whole.finalize(fold(whole, params, ctx, batch))
+    assert len(hk_blocks) == 1
+
+    # One draw's factor is 12 x 5 x 3 float64 numbers.
+    per_draw = 12 * 15 * 8
+
+    for draws, runs in ((1, 5), (2, 3), (5, 1)):
+        hk_blocks.clear()
+        method = curvature._DiagSplit(fisher="mc", mc_samples=5, chunk_bytes=draws * per_draw)
+        _assert_same_diag(method.finalize(fold(method, params, ctx, batch)), want)
+
+        assert len(hk_blocks) == runs
+
+
+@pytest.mark.parametrize("net", ["mlp", "mixed"])
+def test_hooked_mc_diag_detaches_the_params(net):
+    """As the sampled path promises, no gradient flows back to the params."""
+
+    model, lik, x, y = _hooked_net(net)
+    ctx, params = _probed(model, lik, x, y)
+    p = {k: v.clone().requires_grad_() for k, v in params.items()}
+
+    stat = fold(DiagGGN(fisher="mc"), p, ctx, _split(x, y))
+
+    assert all(not s.requires_grad for s in stat.sum.values())
+    assert not stat.weight.requires_grad

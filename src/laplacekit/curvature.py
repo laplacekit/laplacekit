@@ -24,10 +24,11 @@ from types import EllipsisType
 from typing import Any, Generic, Literal, Self, cast
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.func import grad, jacrev, jvp, vjp, vmap
 from typing_extensions import TypeAliasType, TypeVar
 
+import laplacekit._hessiankit as _hessiankit
 from laplacekit import core
 from laplacekit.core import (
     Batch,
@@ -40,6 +41,7 @@ from laplacekit.core import (
     Inputs,
     Joint,
     Likelihood,
+    ModelFn,
     OutputHessian,
     Params,
     PerBlockCurvature,
@@ -53,10 +55,12 @@ from laplacekit.core import (
     pytree,
     replace,
     sample,
+    spawn_generator,
     static,
     tree_map,
 )
-from laplacekit.curvlinops import KFAC, Fisher, _check_fisher, _check_mc
+from laplacekit.kfac import KFAC, Fisher, _check_fisher, _check_mc
+from laplacekit.likelihoods import _can_mask
 
 D = TypeVar("D", infer_variance=True)
 
@@ -74,9 +78,13 @@ __all__ = [
 
 DENSE_MAX_PARAMS = 4096
 
-# Draws for the sampled diagonal `default` picks above `MAX_DENSE_EVENT`. Each draw squares
-# one batch-summed gradient, so a single draw is very noisy.
+# Draws for the sampled diagonal `default` picks above `MAX_DENSE_EVENT`. Off hessiankit's
+# layers, each draw squares one batch-summed gradient, so a single draw is very noisy.
 _LARGE_EVENT_MC_SAMPLES = 32
+
+# Bytes of output factors per hessiankit run of the diagonal, as hessiankit's own bound on
+# per-example gradients.
+_DIAG_CHUNK_BYTES = 2**28
 
 _OutputHessianKind = TypeAliasType("_OutputHessianKind", Literal["exact", "mc", "observed"])
 r"""`"exact"`: the likelihood's closed form. `"mc"`: the MC Fisher with `mc_samples` draws
@@ -897,6 +905,253 @@ class _DenseEmpirical(_DenseSum):
         return replace(stat, sum=sums, weight=stat.weight + w.sum())
 
 
+def _restricted(
+    params: Params, ctx: FitContext, blocks: Sequence[str]
+) -> tuple[Params, FitContext]:
+    """The params and context of some blocks; the model still sees every param in `params`."""
+
+    layout = ctx.layout.restrict(blocks)
+    names = {n for ns in layout.blocks.values() for n in ns}
+    own = {n: p for n, p in params.items() if n in names}
+    rest = {n: p for n, p in params.items() if n not in names}
+    model = ctx.model
+
+    def forward(q: Params, x: Inputs) -> Any:
+        return model({**rest, **q}, x)
+
+    return own, replace(ctx, model=ModelFn(forward, model.module), layout=layout)
+
+
+def _hookable(block: str, names: Sequence[str], caps: Capabilities) -> bool:
+    """Whether the probe says hessiankit can take `block` as it is.
+
+    An `nn.Linear` (input `[N, ..., D]`) or `nn.Conv2d` (input `[N, C, H, W]`) called once
+    per forward, on one row per example, whose weight (and maybe bias) are the subset's
+    names for the block, none tied, all reaching the outputs. A field the probe left
+    empty (capabilities saved by laplacekit 1.4) rules the block out.
+    """
+
+    kind = caps.hooked_types.get(block)
+    ndim = caps.hooked_ndim.get(block)
+
+    if kind not in (nn.Linear, nn.Conv2d) or ndim is None:
+        return False
+
+    if not _hessiankit.counted(block, caps) or _hessiankit.layer_refusal(block, caps, rows=False):
+        return False
+
+    if (kind is nn.Linear and ndim < 2) or (kind is nn.Conv2d and ndim != 4):
+        return False
+
+    own = {f"{block}.weight", f"{block}.bias"}
+
+    if f"{block}.weight" not in names or not set(names) <= own:
+        return False
+
+    connected = caps.connected or frozenset()
+
+    return all(n in connected and n not in caps.tied for n in names)
+
+
+def _routes(layout: core.Layout, caps: Capabilities) -> bool:
+    """Whether a block's module never ran on the probe's examples and didn't reach the outputs.
+
+    That is a sign that the model sends examples to different layers (routed experts).
+    Then a layer that ran on every probe example may still see only some examples of a
+    later batch, which hessiankit refuses, so no block goes to it. A module whose weights
+    the model uses without calling it (Mamba's `conv1d`) reaches the outputs, so it is no
+    such sign.
+    """
+
+    order = set(caps.module_order)
+    connected = caps.connected
+
+    if not order or connected is None:
+        return False
+
+    return any(
+        b != core.ROOT_BLOCK and b not in order and not set(names) & connected
+        for b, names in layout.blocks.items()
+    )
+
+
+def _hooked_blocks(ctx: FitContext) -> tuple[str, ...]:
+    """The blocks `DiagGGN` hands to hessiankit, decided from the probe before any data."""
+
+    if ctx.model.module is None or ctx.caps.connected is None:
+        return ()
+
+    if _routes(ctx.layout, ctx.caps):
+        return ()
+
+    return tuple(b for b, names in ctx.layout.blocks.items() if _hookable(b, names, ctx.caps))
+
+
+@pytree
+class _DiagSplit(_DiagSum):
+    r"""The GGN diagonal (exact, observed, empirical or MC), through hessiankit where it can.
+
+    The blocks `_hooked_blocks` picks go to hessiankit, which backpropagates each output
+    factor through the whole batch once and squares the per-example gradients of each
+    layer from its inputs and output gradients. The other blocks take the autograd path
+    (`_DiagJacobian`, `_DiagEmpirical` or `_DiagSampled`), first. Except for `"mc"`, both
+    give the same numbers.
+
+    With `"mc"`, the hooked blocks square per-example scores at drawn targets, and the
+    other blocks the batch-summed score (`_DiagSampled`). The two have the same mean.
+    The hooked draws come from one generator per batch, spawned from the batch's
+    (`spawn_generator`) after the other blocks' draws: draw $s$ is the $s$-th call of
+    `sample` with it, on the batch's outputs. The params are detached, as
+    `_DiagSampled` detaches them.
+
+    The output factors of a batch take $K N E$ numbers for $K$ factors per output entry,
+    $N$ examples and $E$ entries per example ($S N E$ for $S$ draws with `"mc"`), so
+    hessiankit runs on chunks of entries (or draws) whose factors fit in `chunk_bytes`,
+    and the chunks' sums add up.
+
+    Args:
+        fisher: `"exact"`, `"mc"` or `"empirical"`.
+        observed: The observed Hessian at the targets, with `"exact"`.
+        mc_samples: Draws $S$ per batch, with `"mc"`.
+        chunk_bytes: Upper bound on the bytes of output factors per hessiankit run,
+            except that a run always takes one output entry (or draw).
+    """
+
+    fisher: Literal["exact", "mc", "empirical"] = static(default="exact")
+    observed: bool = static(default=False)
+    mc_samples: int = static(default=1)
+    chunk_bytes: int = static(default=_DIAG_CHUNK_BYTES)
+
+    def _autograd(self) -> "_DiagJacobian | _DiagEmpirical | _DiagSampled":
+        if self.fisher == "empirical":
+            return _DiagEmpirical()
+
+        if self.fisher == "mc":
+            return _DiagSampled(mc_samples=self.mc_samples)
+
+        return _DiagJacobian(output_hessian="observed" if self.observed else "exact")
+
+    @property
+    def requires(self) -> Requirements:
+        """What the autograd path needs; hooks never are."""
+
+        return self._autograd().requires
+
+    def init(self, params: Params, ctx: FitContext, /) -> SumStat:
+        """Zero diagonals per block, after the autograd path's checks."""
+
+        return self._autograd().init(params, ctx)
+
+    def update(
+        self,
+        stat: SumStat,
+        params: Params,
+        batch: Batch,
+        generator: torch.Generator,
+        ctx: FitContext,
+        /,
+    ) -> SumStat:
+        r"""Add $\sum_n w_n C_n$ over the batch, by hessiankit or autograd per block.
+
+        Raises:
+            ValueError: `batch.weights` has a negative entry.
+            CapabilityError: The batch has no targets and the method needs them, or
+                hessiankit can't handle a block after all (a weight also used outside its
+                layer's call, say); the message names the block.
+            StructureError: As the autograd path raises.
+        """
+
+        w = _weights(batch, stat.weight)
+        hooked = _hooked_blocks(ctx)
+        rest = tuple(b for b in ctx.layout.blocks if b not in hooked)
+        sums = dict(stat.sum)
+
+        if rest:
+            p, c = _restricted(params, ctx, rest)
+            part = SumStat({b: stat.sum[b] for b in rest}, stat.weight)
+            sums.update(self._autograd().update(part, p, batch, generator, c).sum)
+
+        if hooked:
+            # The hooked blocks' diagonals depend on the other params too (D8).
+            graph = any(t.requires_grad for t in params.values())
+            p, c = _restricted(params, ctx, hooked)
+
+            if self.fisher == "mc":
+                p = {k: v.detach() for k, v in p.items()}
+                first = next(iter(p.values()))
+                generator = spawn_generator(generator, device=first.device)
+                graph = False
+
+            for b, v in self._hooked(p, c, batch, generator, hooked, graph).items():
+                sums[b] = stat.sum[b] + v.to(stat.weight.dtype)
+
+        return SumStat(sums, stat.weight + w.sum())
+
+    def _hooked(
+        self,
+        params: Params,
+        ctx: FitContext,
+        batch: Batch,
+        generator: torch.Generator,
+        blocks: tuple[str, ...],
+        graph: bool,
+    ) -> dict[str, Tensor]:
+        """The batch's diagonal sums of `blocks` from hessiankit, in chunks of output entries.
+
+        Each run takes as many entries (draws, with `"mc"`) as keep its factors within
+        `chunk_bytes`, at least one. The first run learns the output's size.
+        """
+
+        per_entry = 2 if self.observed else 1
+        state: dict[str, int] = {}
+        start = 0
+        sums: dict[str, Tensor] = {}
+
+        def factors(f: Tensor) -> Any:
+            event = {"empirical": 1, "mc": self.mc_samples}.get(self.fisher, f[0].numel())
+            size = per_entry * f.numel() * f.element_size()
+            step = state.setdefault("step", max(1, self.chunk_bytes // size))
+            state["event"] = event
+
+            return _hessiankit.diag_factors(
+                ctx.likelihood,
+                f,
+                fisher=self.fisher,
+                observed=self.observed,
+                generator=generator,
+                inputs=batch.inputs,
+                targets=batch.targets,
+                entries=range(start, min(start + step, event)),
+                mc_samples=self.mc_samples,
+            )
+
+        while not state or start < state["event"]:
+            res = _hessiankit.run(
+                ctx,
+                params,
+                batch,
+                factors,
+                blocks=blocks,
+                what="DiagGGN",
+                diagonal=True,
+                create_graph=graph,
+            )
+
+            for b in blocks:
+                d = res.diagonal[b]
+                per = {f"{b}.weight": d.weight}
+
+                if d.bias is not None:
+                    per[f"{b}.bias"] = d.bias
+
+                flat = ctx.layout.flatten(per, b)
+                sums[b] = flat if b not in sums else sums[b] + flat
+
+            start += state["step"]
+
+        return sums
+
+
 class _Delegating(Generic[D]):
     """Forwards a curvature method's steps to the implementation its options pick."""
 
@@ -978,20 +1233,42 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
 
     `fisher` picks $H_n$ (see `Fisher`):
 
-    - `"exact"`: the closed form, through $E$ VJPs per example (needs vjp and vmap). It
-      forms the $E$ per-example gradients, so a batch of $N$ examples costs about $N E$
-      backward passes of one example and holds $N P$ numbers per output entry. On a large
-      network that is far slower than `KFAC()` or `"mc"`, which cost a few backward passes
-      of the whole batch: an MLP with 235,000 parameters and $E = 10$ takes about a minute
-      on 5,000 examples on a CPU, against under a second for `KFAC()`.
-    - `"mc"`: the Monte Carlo Fisher from plain backward passes: for each of the
-      $S$ draws $\tilde{y}_n \sim p(y \mid f_n)$, one backward of
-      $\sum_n \sqrt{w_n} \log p(\tilde{y}_n \mid f_n)$, squared. Needs nothing from the
-      model, so it works on any model (a language model with fused attention, say).
+    - `"exact"`: the closed form. On an `nn.Linear` or `nn.Conv2d` block, hessiankit
+      computes it from the layer's inputs and output gradients: about $E$ backward passes
+      of the whole batch, one per output entry, as for `KFAC()`. Every other block takes
+      $E$ VJPs per example (needs vjp and vmap), which form the per-example gradients: a
+      batch of $N$ examples costs about $N E$ backward passes of one example. That is far
+      slower on a large network.
+    - `"mc"`: the Monte Carlo Fisher, from $S$ draws $\tilde{y}_{ns} \sim p(y \mid f_n)$.
+      On an `nn.Linear` or `nn.Conv2d` block, hessiankit squares the per-example score
+      gradients $g_{ns} = \nabla_\theta \log p(\tilde{y}_{ns} \mid f_n)$ and the batch
+      adds $\sum_n w_n \frac{1}{S} \sum_s g_{ns}^{\odot 2}$, at one backward pass of the
+      whole batch per draw. Every other block takes one plain backward of
+      $\sum_n \sqrt{w_n} \log p(\tilde{y}_{ns} \mid f_n)$ per draw and squares it. That
+      needs nothing from the model, so it works on any model (a language model with fused
+      attention, say), but the cross terms between examples make it noisier. Both have
+      the MC Fisher diagonal as their mean. No gradient flows back to the params.
     - `"empirical"`: the squared per-example gradients at the batch's targets.
 
     `observed=True` takes the Hessian of $-\log p(y \mid f)$ at the batch's targets
     instead of the Fisher, which can be indefinite (a heteroscedastic Gaussian).
+
+    The probe decides before any data which blocks go to hessiankit
+    (`Capabilities.hooked_types` and the other `hooked_*` fields): a Linear or Conv2d called
+    once per forward, on one row per example, with its weight in the subset and no tied or
+    unreached tensor. Except with `"mc"`, both paths give the same numbers. When some fitted
+    layer never ran on the probe's examples and the outputs didn't depend on it there, the
+    model routes examples (experts), and every block takes the autograd path. A weight also
+    used outside its layer's call is caught only during the fit, and raises
+    `CapabilityError`. hessiankit takes row $n$ of a hooked layer's input to be example $n$
+    of the output, and nothing checks it. A model that reorders the examples between such a
+    layer and the output, as in `lin(x.flip(0)).flip(0)`, still gets the right diagonal
+    without weights. With `Batch.weights`, each row gets the weight of the example at its
+    index, the wrong one. Put the model in eval mode first: hessiankit warns about a module
+    in training mode, with a `UserWarning` (`hessiankit.HessiankitWarning`). To silence it,
+    use `warnings.filterwarnings("ignore", message="the model is in training mode")`, or
+    `warnings.simplefilter("ignore", hessiankit.HessiankitWarning)` after `import
+    hessiankit`.
 
     Args:
         fisher: Which Fisher, `"exact"`, `"mc"` or `"empirical"`.
@@ -1013,13 +1290,9 @@ class DiagGGN(_Delegating[BlockDiag[core.Diag]]):
         _check_mc(self, self.fisher, self.mc_samples)
 
     def _impl(self) -> Any:
-        if self.fisher == "mc":
-            return _DiagSampled(mc_samples=self.mc_samples or 1)
-
-        if self.fisher == "empirical":
-            return _DiagEmpirical()
-
-        return _DiagJacobian(output_hessian="observed" if self.observed else "exact")
+        return _DiagSplit(
+            fisher=self.fisher, observed=self.observed, mc_samples=self.mc_samples or 1
+        )
 
 
 @pytree
@@ -1516,12 +1789,15 @@ def _loop_grads(
 
         with torch.enable_grad():
             per = log_prob(ctx.likelihood, ctx.model(p, xi), yi, inputs=xi, targets=ti)
-            grads = cast(
-                Sequence[Tensor | None],
-                torch.autograd.grad(
+
+        # A log-probability that doesn't read the params has zero gradients.
+        if not per.requires_grad:
+            grads: Sequence[Tensor | None] = [None] * len(names)
+        else:
+            with torch.enable_grad():
+                grads = torch.autograd.grad(
                     per.sum(), [p[k] for k in names], create_graph=keep, allow_unused=True
-                ),
-            )
+                )
 
         g = {
             k: (torch.zeros_like(p[k]) if gk is None else gk)
@@ -1551,9 +1827,20 @@ def _choose(
     names = layout.blocks[block]
     # KFAC needs the layer's weight; a bias-only block goes to the next rule. `check`
     # refuses hook methods on every block once anything is selected, so none gets KFAC then.
+    # For a likelihood that can mask, `supports` checks the layer's positions against the
+    # output's; without them (a 1.4 file) KFAC would only find out at the first batch.
+    # So do a layer's calls and rows: KFAC checks them where the probe counted them.
+    # Weights need one row per example, as masks do; KFAC refuses them at the first batch.
+    # A model that routes examples to some layers only gets no hooks (see `_routes`).
+    masked = likelihood is not None and _can_mask(likelihood)
+    positions = caps.output_positions is not None and block in caps.hooked_positions
+    rows = not weighted or _hessiankit.layer_refusal(block, caps, rows=False) is None
     kfac = (
-        not weighted
+        rows
+        and not _routes(layout, caps)
         and not caps.selected
+        and (positions or not masked)
+        and _hessiankit.counted(block, caps)
         and KFAC.supports(likelihood, caps, names)
         and block in caps.hooked
         and f"{block}.weight" in names
@@ -1604,15 +1891,25 @@ def default(
     tokens times vocabulary, or pixels times classes) get only sampled methods:
     `KFAC(fisher="mc")` where KFAC fits, else `DenseGGN(fisher="mc")` for blocks of at
     most `DENSE_MAX_PARAMS` parameters, else `DiagGGN(fisher="mc", mc_samples=32)`. None of
-    them needs vjp or vmap. The sampled diagonal squares one batch-summed gradient per
-    draw, so a single draw is very noisy; it takes 32.
+    them needs vjp or vmap. Off hessiankit's layers, the sampled diagonal squares one
+    batch-summed gradient per draw, so a single draw is very noisy; it takes 32.
 
-    KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor,
-    or a parameter the outputs don't depend on, from `caps.connected`) or the batches carry
-    per-example weights. It is skipped on every block once
-    the probe recorded index selections (`caps.selected`), since `check` then refuses hook
-    methods for the whole fit. KFAC also needs the layer's weight in the block, so a
-    bias-only block goes to the next method.
+    KFAC is skipped when `KFAC.supports` refuses the block (the likelihood, a tied tensor, a
+    parameter the outputs don't depend on, from `caps.connected`, a layer that runs more
+    than once per forward or doesn't see a fixed number of rows per example on dim 0, or,
+    for a likelihood that can mask, a layer whose positions are neither the output's nor
+    one), or the batches carry per-example weights and the layer sees several rows per
+    example (`caps.hooked_rows`), since KFAC can't tell which rows to weigh. It is skipped
+    on every block when a fitted layer never ran on the probe's examples
+    (`caps.module_order`) and the outputs didn't depend on it there (`caps.connected`): such
+    a model routes examples to some layers only (experts), and a layer that saw every probe
+    example may see only some of a later batch. It is also skipped when the probe didn't
+    count the layer's calls (`caps.hooked_calls`, empty in a 1.4 file), and, with a
+    likelihood that can mask, when it didn't record the positions (`caps.hooked_positions`,
+    `caps.output_positions`). It is skipped on every block once the probe recorded index
+    selections (`caps.selected`), since `check` then refuses hook methods for the whole fit.
+    KFAC also needs the layer's weight in the block, so a bias-only block goes to the next
+    method.
 
     A likelihood without a closed-form output Hessian gets the GGN methods with
     `fisher="mc"`. One with neither an output Hessian nor sampling (`from_log_prob`) gets
@@ -1622,7 +1919,8 @@ def default(
         params: The parameters to fit. Their blocks are those of `Layout.by_module`.
         caps: The probe's capabilities.
         likelihood: The likelihood. With None, KFAC checks only the tie.
-        weighted: Whether the batches carry per-example weights.
+        weighted: Whether the batches carry per-example weights. KFAC weighs examples, but
+            not on a layer that sees several rows per example.
 
     Returns:
         The methods as a `PerBlockCurvature`. Blocks with the same method share one rule (`"*"` when

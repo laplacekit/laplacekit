@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 import torch
+from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from torch import nn
 from torch.torch_version import TorchVersion
@@ -40,8 +41,7 @@ Status = TypeAliasType("Status", Literal["ok", "warning", "error"])
 _GROUP = "laplacekit.plugins"
 
 TORCH_FLOOR = "2.15"
-CURVLINOPS = "curvlinops-for-pytorch"
-CURVLINOPS_PIN = "3.0.1"
+HESSIANKIT = "hessiankit"
 
 _CORE = "laplacekit"
 
@@ -210,20 +210,27 @@ def _torch() -> HealthCheck:
     return HealthCheck("torch", "ok", f"{version} (>= {TORCH_FLOOR})")
 
 
-def _curvlinops() -> HealthCheck:
-    try:
-        version = metadata.version(CURVLINOPS)
-    except metadata.PackageNotFoundError:
-        return HealthCheck(CURVLINOPS, "error", f"not installed; KFAC needs =={CURVLINOPS_PIN}")
+def _hessiankit() -> HealthCheck:
+    """hessiankit, which computes KFAC, inside the range laplacekit's metadata requires."""
 
-    if version != CURVLINOPS_PIN:
+    required = next(
+        line
+        for line in metadata.requires(_CORE) or ()
+        if Requirement(line).name == HESSIANKIT and Requirement(line).marker is None
+    )
+    specifier = Requirement(required).specifier
+
+    try:
+        version = metadata.version(HESSIANKIT)
+    except metadata.PackageNotFoundError:
+        return HealthCheck(HESSIANKIT, "error", f"not installed; laplacekit needs {required}")
+
+    if not specifier.contains(version, prereleases=True):
         return HealthCheck(
-            CURVLINOPS,
-            "error",
-            f"{version} installed, but the KFAC adapter is pinned to =={CURVLINOPS_PIN}",
+            HESSIANKIT, "error", f"{version} installed, but laplacekit needs {required}"
         )
 
-    return HealthCheck(CURVLINOPS, "ok", version)
+    return HealthCheck(HESSIANKIT, "ok", f"{version} (laplacekit needs {required})")
 
 
 def _autograd() -> HealthCheck:
@@ -255,7 +262,7 @@ def _float64() -> HealthCheck:
 
 
 def _torchvision() -> HealthCheck:
-    """Import torchvision, which Curvlinops pulls in through BackPACK.
+    """Import torchvision, when it is installed.
 
     The core never imports it, but `transformers` and `peft` do. A torchvision built for
     another torch (a PyPI wheel next to a CPU-index torch, say) fails that import with a
@@ -283,7 +290,7 @@ def _torchvision() -> HealthCheck:
 
 _CORE_CHECKS: tuple[tuple[str, Callable[[], HealthCheck]], ...] = (
     ("torch", _torch),
-    (CURVLINOPS, _curvlinops),
+    (HESSIANKIT, _hessiankit),
     ("autograd", _autograd),
     ("float64", _float64),
     ("torchvision", _torchvision),
@@ -437,8 +444,9 @@ def plugins() -> Plugins:
 def health() -> HealthReport:
     """Check the install: the core, then each plugin registered under `laplacekit.plugins`.
 
-    Core checks: the torch version floor, the exact Curvlinops pin, a probe of a 2-layer
-    CPU MLP (vjp, jvp, vmap, vjp_twice), float64 support, and whether torchvision imports.
+    Core checks: the torch version floor, hessiankit inside the range laplacekit
+    requires, a probe of a 2-layer CPU MLP (vjp, jvp, vmap,
+    vjp_twice), float64 support, and whether torchvision imports.
     A torchvision built for another torch is a `warning`: the core works, but `transformers`
     and `peft` fail to import. Each plugin gets a `supports`
     check (is the installed laplacekit in its range?), then its own checks. A check or a

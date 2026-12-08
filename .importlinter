@@ -17,6 +17,8 @@ source_modules =
     laplacekit.curvature
     laplacekit.function_space
     laplacekit.curvlinops
+    laplacekit.kfac
+    laplacekit._hessiankit
     laplacekit.likelihoods
     laplacekit.priors
     laplacekit.predictive

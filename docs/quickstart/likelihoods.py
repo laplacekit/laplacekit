@@ -59,6 +59,7 @@ def bradley_terry(f, y):
 
 
 lik = lk.likelihoods.from_log_prob(bradley_terry)
+model.eval()
 post = lk.laplace(model, loader, likelihood=lik, subset=lk.subsets.all)
 print(post)
 

@@ -84,6 +84,8 @@ for _ in range(50):
         nn.functional.cross_entropy(model(xb), yb).backward()
         opt.step()
 
+model.eval()
+
 with torch.no_grad():
     acc = (model(x_test).argmax(-1) == y_test).float().mean()
 
@@ -191,7 +193,13 @@ fit(
 # The isotropic prior lives in the same eigenbasis, so the layer's precision is $(Q_B \otimes Q_A) \big( N \mathrm{diag}(\beta \otimes \alpha) + \lambda I \big) (Q_B \otimes Q_A)^\top$.
 # Its log-determinant, inverse and square root then only touch the eigenvalues.
 # **laplacekit** stores each layer this way, as a `KronEigenbasis`, and never forms the full block.
-# The factors come from `curvlinops`.
+# The factors come from `hessiankit`.
+#
+# `lk.KFAC` has two more options for layers that see several positions per example, such as the pixels of a convolution.
+# By default, KFAC treats each position like an example.
+# With `form="reduce"`, it first sums the gradients over the positions and averages the inputs, which suits a model that pools them into one prediction per example.
+# With `input_positions="support"`, $A$ keeps only the positions that the output's gradients reach, e.g., the last token when a head runs on every token but only the last one is read.
+# We keep the defaults here.
 
 # %%
 fit("KFAC", hessian_approx=lk.KFAC(), subset=lk.subsets.all)
@@ -500,7 +508,7 @@ plt.show()
 # 1. If $E > 4096$, the exact methods are too expensive, since they cost one pass per output entry or a dense $E \times E$ output Hessian per example.
 #    Every block gets a sampled method: KFAC with a Monte Carlo Fisher, `KFAC(fisher="mc")`, where KFAC applies, else the dense Monte Carlo Fisher, `DenseGGN(fisher="mc")`, for a block of at most 4096 parameters, else the sampled Fisher diagonal with 32 draws, `DiagGGN(fisher="mc", mc_samples=32)`.
 #    None of them needs `vjp` or `vmap`. The dense one never forms the output Hessian; it takes per-example gradients at sampled targets.
-#    The diagonal squares one batch-summed gradient per draw, so a single draw is very noisy, and we average 32 of them.
+#    On a Linear or Conv2d layer, the diagonal squares each example's gradient at its drawn target. Elsewhere it squares one batch-summed gradient per draw, so a single draw is very noisy, and we average 32 of them.
 # 2. If the model supports `vjp` and `vmap`, a block of at most 4096 parameters gets the dense GGN.
 # 3. Otherwise, the block gets KFAC where KFAC applies.
 # 4. Otherwise, it gets the exact diagonal, again if the model supports `vjp` and `vmap`.
