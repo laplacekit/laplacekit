@@ -305,6 +305,25 @@ def test_load_fills_a_leaf_marked_as_added() -> None:
     torch.testing.assert_close(loaded.x, torch.ones(2))
 
 
+def test_load_puts_a_defaulted_leaf_on_the_map_location() -> None:
+    """A tensor default goes where the file's tensors go."""
+
+    blob = torch.load(_saved(_Offset(torch.ones(2), torch.ones(2))), weights_only=True)
+    del blob["spec"]["fields"]["offset"]
+    old = io.BytesIO()
+    torch.save(blob, old)
+    old.seek(0)
+    loaded = lk.load(old, _mlp(), map_location="meta")
+
+    assert loaded.x.device.type == "meta" and loaded.offset.device.type == "meta"
+
+
+@lk.core.pytree
+class _Offset:
+    x: torch.Tensor
+    offset: torch.Tensor = added_leaf(default_factory=lambda: torch.zeros(2))
+
+
 @lk.core.pytree
 class _Scaled:
     x: torch.Tensor

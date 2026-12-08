@@ -678,7 +678,8 @@ class KFAC:
         if batch.weights is None:
             every = torch.tensor(float(batch.size), dtype=dtype, device=stat.weight.device)
         else:
-            every = batch.weights.detach().sum().to(dtype=dtype, device=stat.weight.device)
+            w = batch.weights.detach().to(stat.weight.device)
+            every = w.sum(dtype=dtype)
 
         return KronStat(a, g, stat.weight + every, stat.shapes, stat.kept_weight + total.to(dtype))
 

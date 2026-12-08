@@ -104,6 +104,47 @@ def test_monoid_law():
     assert comb.weight == joint.weight == N_BATCHES * BATCH
 
 
+def test_monoid_law_with_a_masked_example():
+    """Folding two halves and adding them gives the joint fold, kept weight included,
+    when one half holds a fully masked example."""
+
+    _, ctx, params, x, y = make("cat")
+    ctx = dataclasses.replace(ctx, likelihood=lk.Categorical(ignore_index=-100))
+    y = y.clone()
+    y[3] = -100
+    method = KFAC()
+    bs = batches(x, y)
+
+    left = fold(method, params, ctx, bs[:2])
+    right = method.init(params, ctx)
+
+    for i, b in enumerate(bs[2:]):
+        right = method.update(right, params, b, _gen(i + 2), ctx)
+
+    joint = fold(method, params, ctx, bs)
+    comb = left + right
+
+    assert float(joint.kept_weight) == N_BATCHES * BATCH - 1
+    torch.testing.assert_close(comb.kept_weight, joint.kept_weight, rtol=0, atol=0)
+    torch.testing.assert_close(comb.weight, joint.weight, rtol=0, atol=0)
+
+    got, want = method.finalize(comb), method.finalize(joint)
+
+    torch.testing.assert_close(
+        blockdiag_dense(got, ctx), blockdiag_dense(want, ctx), rtol=1e-10, atol=1e-12
+    )
+
+
+def test_half_precision_weights_sum_in_the_statistic_dtype():
+    """Two float16 weights of 40000 sum to inf in float16; the statistic counts 80000."""
+
+    _, ctx, params, x, y = make("cat")
+    w = torch.full((2,), 40000.0, dtype=torch.float16)
+    stat = KFAC().update(KFAC().init(params, ctx), params, Batch(x[:2], y[:2], w), _gen(0), ctx)
+
+    assert float(stat.weight) == 80000.0
+
+
 @pytest.mark.parametrize("fisher", ["exact", "mc"])
 def test_negative_weights_raise_value_error(fisher):
     """As in the other methods: a negative weight is a bad value, not a bad shape."""

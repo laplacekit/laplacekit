@@ -31,7 +31,7 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypeVar
 
-from laplacekit.core._pytree import PYTREE_CLASSES, loads_default
+from laplacekit.core._pytree import PYTREE_CLASSES, loads_default, tree_map
 from laplacekit.core.layout import Layout
 from laplacekit.core.likelihoods import Likelihood
 from laplacekit.core.model import ModelFn, _ModuleForward
@@ -469,7 +469,7 @@ class _Reader:
         if not all(loads_default(f) for f in missing):
             raise StructureError(f"load: {key} has other fields than the file's")
 
-        newer = {f.name: _default(f) for f in missing}
+        newer = {f.name: self._on_device(_default(f)) for f in missing}
 
         obj = object.__new__(cls)
 
@@ -483,6 +483,14 @@ class _Reader:
             object.__setattr__(obj, name, value)
 
         return obj
+
+    def _on_device(self, value: Any) -> Any:
+        """A default's tensors on the loaded tensors' device."""
+
+        def move(leaf: Any) -> Any:
+            return leaf.to(self.device) if isinstance(leaf, Tensor) else leaf
+
+        return tree_map(move, value)
 
 
 def _default(f: dataclasses.Field[Any]) -> Any:

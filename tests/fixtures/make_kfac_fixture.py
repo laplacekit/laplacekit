@@ -1,8 +1,11 @@
 """Write `kfac_curvlinops.pt` and `kfac_posterior_1_4.lk` with the Curvlinops KFAC.
 
-Run once, while `lk.KFAC` is still the Curvlinops adapter:
+Run once, in a checkout where `lk.KFAC` is still the Curvlinops adapter (laplacekit 1.4),
+with this script and `tests/test_kfac_fixture.py` copied in:
 
     uv run python tests/fixtures/make_kfac_fixture.py
+
+It stops, leaving both files as they are, when `lk.KFAC` is another implementation.
 
 `kfac_curvlinops.pt` holds `run_case` for every case of `tests/test_kfac_fixture.py`
 and the predictive probabilities of the saved posterior on 8 fixed inputs.
@@ -23,6 +26,9 @@ import laplacekit as lk  # noqa: E402
 
 
 def main() -> None:
+    if lk.KFAC.__module__ != "laplacekit.curvlinops":
+        sys.exit(f"lk.KFAC comes from {lk.KFAC.__module__}, not the Curvlinops adapter")
+
     cases = {case: run_case(case) for case in CASES}
 
     model, data, x = posterior_setup()
