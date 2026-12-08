@@ -301,6 +301,7 @@ quartodoc:
           include_inherited: true
         - LowRankGGN
         - KFAC
+        - EKFAC
         - per_block
         - curvature.default
     - subtitle: Predictive

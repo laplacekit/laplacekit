@@ -1,6 +1,7 @@
 """The one place that calls hessiankit.
 
-`run` computes per-batch curvature sums for hooked layers with `hk.compute`.
+`run` computes per-batch curvature sums for hooked layers with `hk.compute`: the GGN
+diagonal, KFAC's factors, or the GGN's diagonal in given eigenbases (EKFAC).
 `kfac_factors` builds the output factors of a built-in likelihood for KFAC, and
 `diag_factors` those of any likelihood for the GGN diagonal, exact or sampled. hessiankit's errors
 become laplacekit's: a model it can't handle is a `CapabilityError`, factors or masks
@@ -8,7 +9,7 @@ that don't fit the outputs are a `StructureError`.
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import EllipsisType
 from typing import Literal, cast
 
@@ -40,6 +41,9 @@ Kind = Literal["exact", "mc", "empirical"]
 
 RULES: frozenset[type[nn.Module]] = frozenset(hk.DEFAULT_RULES)
 """The layer types hessiankit has a rule for; the probe hooks the same ones."""
+
+Factors = Callable[[Tensor], hk.OutputFactors]
+"""The output factors of a batch, given its outputs."""
 
 
 def layer_refusal(block: str, caps: Capabilities, *, rows: bool) -> str | None:
@@ -98,7 +102,7 @@ def run(
     ctx: FitContext,
     params: Params,
     batch: Batch,
-    factors: Callable[[Tensor], hk.OutputFactors],
+    factors: Factors,
     *,
     blocks: Sequence[str],
     what: str,
@@ -107,6 +111,7 @@ def run(
     kfac: Literal["expand", "reduce"] | None = None,
     output_mask: tuple[Tensor, tuple[int, ...]] | None = None,
     a_positions: Literal["all", "support"] = "all",
+    ekfac: tuple[Mapping[str, Tensor], Mapping[str, Tensor]] | None = None,
 ) -> hk.Result:
     """Run `hk.compute` on one batch for the layers `blocks`, at `params`.
 
@@ -133,6 +138,11 @@ def run(
         output_mask: The output mask with size 1 on each event axis, and the event axes.
         a_positions: The positions in `A` and `T_n`: every one (`"all"`, as Curvlinops
             3.0.1), or those the output gradients reach (`"support"`). For `kfac` only.
+        ekfac: The eigenbases `(qa, qg)` by layer, `[in (+1), in (+1)]` and
+            `[out, out]`: compute the GGN's diagonal in them, summed over the batch. A basis
+            without the ones column of a layer's bias (a subset without the bias) gets it,
+            and the result then has a column for the bias, the last. A layer may see k rows
+            per example, as with `kfac="expand"`.
 
     Returns:
         hessiankit's result: per layer, sums over the batch and the total weight.
@@ -168,7 +178,7 @@ def run(
 
     stacked: dict[str, int] = {}
 
-    if kfac == "expand" and not diagonal:
+    if (kfac == "expand" or ekfac is not None) and not diagonal:
         stacked = {b: k for b in blocks if (k := ctx.caps.hooked_rows.get(b, 1)) != 1}
 
     if stacked and (
@@ -188,6 +198,7 @@ def run(
 
     graph = torch.is_grad_enabled() and create_graph
     mask, axes = (None, None) if output_mask is None else output_mask
+    reductions = None if ekfac is None else {"ekfac": _EKFAC(*ekfac)}
 
     try:
         res = hk.compute(
@@ -207,6 +218,7 @@ def run(
             dtype=stat_dtype(first.dtype),
             create_graph=graph,
             stacked=stacked or None,
+            reductions=reductions,
         )
     except hk.CaptureError as e:
         hint = ""
@@ -220,16 +232,33 @@ def run(
         raise CapabilityError(f"{what}: {e}{hint}") from e
     except hk.UnsupportedLayerError as e:
         raise CapabilityError(f"{what}: {e}") from e
-    except hk.FactorError as e:
+    except (hk.FactorError, hk.ConfigurationError) as e:
         raise StructureError(f"{what}: {e}") from e
 
-    if not stacked:
+    if not stacked or kfac is None:
         return res
 
     # hessiankit averages A over an example's rows; Curvlinops 3.0.1 adds each in full.
     kron = {b: replace(k, a=k.a * stacked.get(b, 1)) for b, k in res.kron.items()}
 
     return replace(res, kron=kron)
+
+
+@dataclass(frozen=True)
+class _EKFAC(hk.EKFAC):
+    """`hk.EKFAC` that adds the ones column of a layer's bias to an input basis without it.
+
+    The bias column is then its own eigenvector, so the weight's entries are those of the
+    basis given.
+    """
+
+    def init(self, layer: hk.Layer, /) -> hk.LayerEKFAC:
+        qa = self.qa[layer.name]
+
+        if layer.has_bias and qa.shape[-1] == layer.d_in:
+            qa = torch.block_diag(qa, qa.new_ones(1, 1))
+
+        return hk.EKFAC({layer.name: qa}, self.qg).init(layer)
 
 
 def hk_output_mask(lik: Likelihood, f: Outputs, keep: Tensor) -> tuple[Tensor, tuple[int, ...]]:
@@ -260,8 +289,9 @@ def kfac_factors(
     mc_samples: int,
     generator: torch.Generator | None,
     targets: Tensor | None,
+    grouping: Literal["columns", "full"] = "columns",
 ) -> hk.OutputFactors:
-    r"""The output factors of a `Categorical`, `Bernoulli` or `Gaussian`, a column each.
+    r"""The output factors of a `Categorical`, `Bernoulli` or `Gaussian`.
 
     For a Gaussian, the factors carry $\sigma$: a fixed one, per output or a scalar, or
     1 for the unit Gaussian of a late fit.
@@ -274,6 +304,10 @@ def kfac_factors(
         generator: The generator of the draws for `"mc"`.
         targets: The targets for `"empirical"`, valid at every position (masked ones
             replaced). Not read otherwise.
+        grouping: For `"exact"` on outputs with several positions: `"columns"` puts column
+            $c$ of every position's square root in one factor, as KFAC's expand form takes
+            them; `"full"` gives each position and column its own factor, exact for any
+            reduction, the diagonal and EKFAC's included, at positions times more factors.
 
     Returns:
         The factors, `[E, *f.shape]`.
@@ -295,7 +329,7 @@ def kfac_factors(
                 generator=generator,
                 mc_samples=mc_samples,
                 class_dim=lik.class_dim,
-                grouping="columns",
+                grouping=grouping,
             )
 
         if isinstance(lik, Bernoulli):
@@ -305,7 +339,7 @@ def kfac_factors(
                 targets=y,
                 generator=generator,
                 mc_samples=mc_samples,
-                grouping="columns",
+                grouping=grouping,
             )
 
         if isinstance(lik, Gaussian):
@@ -318,7 +352,7 @@ def kfac_factors(
                 targets=y,
                 generator=generator,
                 mc_samples=mc_samples,
-                grouping="columns",
+                grouping=grouping,
             )
     except hk.FactorError as e:
         raise StructureError(str(e)) from e

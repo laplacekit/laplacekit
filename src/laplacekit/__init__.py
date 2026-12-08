@@ -51,7 +51,7 @@ from laplacekit.curvature import (
     LowRankGGN,
 )
 from laplacekit.front import laplace, predict
-from laplacekit.kfac import KFAC
+from laplacekit.kfac import EKFAC, KFAC
 from laplacekit.likelihoods import Bernoulli, Categorical, Gaussian
 from laplacekit.predictive import MC, Bridge, Linearized, Probit, WeightSamples
 from laplacekit.tuning import GridSearch, MarginalLikelihood, Minimize, tune
@@ -74,6 +74,7 @@ __all__ = [
     "DenseGGN",
     "DenseHessian",
     "DiagGGN",
+    "EKFAC",
     "Gaussian",
     "GridSearch",
     "HealthCheck",
