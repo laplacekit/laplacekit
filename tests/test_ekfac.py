@@ -19,6 +19,7 @@ from laplacekit.kfac import EKFAC, KFAC
 
 N = 12
 BATCH = 4
+T = 3
 
 
 class _Pairs(nn.Module):
@@ -55,6 +56,14 @@ def _model(kind: str) -> tuple[nn.Module, Tensor]:
             nn.Linear(12, 3),
         )
         x = torch.randn(N, 2, 4, 4)
+    elif kind == "tokens":
+        # Outputs `[N, T, 3]`: a prediction per token.
+        model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 3))
+        x = torch.randn(N, T, 3)
+    elif kind == "seg":
+        # Logits `[N, 3, H, W]`: a prediction per pixel, classes on dim 1.
+        model = nn.Sequential(nn.Conv2d(2, 3, 3, padding=1), nn.Tanh(), nn.Conv2d(3, 3, 1))
+        x = torch.randn(N, 2, 3, 3)
     else:
         model = _Pairs()
         x = torch.randn(N, 2, 3)
@@ -68,10 +77,12 @@ def _setup(kind: str, lik: lk.core.Likelihood | None = None, weights_only: bool 
     n_out = 2 if kind == "pairs" else 3
     g = torch.Generator().manual_seed(1)
 
+    positions = {"tokens": (T,), "seg": (3, 3)}.get(kind, ())
+
     if isinstance(lik, lk.Gaussian):
-        y = torch.randn(N, n_out, generator=g, dtype=torch.float64)
+        y = torch.randn(N, *positions, n_out, generator=g, dtype=torch.float64)
     else:
-        y = torch.randint(0, n_out, (N,), generator=g)
+        y = torch.randint(0, n_out, (N, *positions), generator=g)
 
     fn = ModelFn.from_module(model)
     params = {k: v.detach() for k, v in model.named_parameters()}
@@ -111,17 +122,30 @@ def _fit(method, params, ctx, bs):
         step, p = out, p + 1
 
 
+def _class_last(lik, f: Tensor) -> Tensor:
+    """Outputs as `[N, P, C]`: positions, then classes (or a Gaussian's outputs)."""
+
+    if isinstance(lik, lk.Categorical):
+        f = f.movedim(lik.class_dim, -1)
+
+    return f.reshape(f.shape[0], -1, f.shape[-1])
+
+
 def _output_hessian(lik, f: Tensor) -> Tensor:
-    """`[N, C, C]`: softmax's `diag(p) - p p^T`, or `I / sigma^2`."""
+    """`[N, P C, P C]` for outputs `[N, P, C]`: softmax's `diag(p) - p p^T` per position,
+    or `I / sigma^2`. Positions don't interact."""
+
+    n, positions, c = f.shape
 
     if isinstance(lik, lk.Gaussian):
-        eye = torch.eye(f.shape[1], dtype=f.dtype)
+        eye = torch.eye(positions * c, dtype=f.dtype)
 
-        return (eye / lik.sigma**2).expand(f.shape[0], -1, -1)
+        return (eye / lik.sigma**2).expand(n, -1, -1)
 
     p = f.softmax(-1)
+    per = torch.diag_embed(p) - p[..., :, None] * p[..., None, :]  # [N, P, C, C]
 
-    return torch.diag_embed(p) - p[:, :, None] * p[:, None, :]
+    return torch.stack([torch.block_diag(*per[i]) for i in range(n)])
 
 
 def _dense_ggn(model, lik, params, x, block: str, has_bias: bool, keep=None) -> Tensor:
@@ -141,14 +165,14 @@ def _dense_ggn(model, lik, params, x, block: str, has_bias: bool, keep=None) -> 
         if has_bias:
             p[f"{block}.bias"] = m[:, -1]
 
-        return functional_call(model, p, (x,))
+        return _class_last(lik, functional_call(model, p, (x,)))
 
     m = w.reshape(out, -1)
 
     if has_bias:
         m = torch.cat([m, fixed[f"{block}.bias"].detach()[:, None]], 1)
 
-    jac = jacrev(f)(m).flatten(2)  # [N, C, out * K]
+    jac = jacrev(f)(m).flatten(3).flatten(1, 2)  # [N, P C, out * K]
     h = _output_hessian(lik, f(m).detach())
 
     if keep is not None:
@@ -168,8 +192,11 @@ def _basis(op: core.KronEigenbasis) -> Tensor:
         ("mlp", lk.Gaussian(sigma=0.3)),
         ("cnn", lk.Categorical()),
         ("pairs", lk.Categorical()),
+        ("tokens", lk.Categorical()),
+        ("tokens", lk.Gaussian(sigma=0.5)),
+        ("seg", lk.Categorical(class_dim=1)),
     ],
-    ids=["mlp-cat", "mlp-gauss", "cnn", "rows-per-example"],
+    ids=["mlp-cat", "mlp-gauss", "cnn", "rows-per-example", "tokens-cat", "tokens-gauss", "seg"],
 )
 def test_evals_are_the_dense_ggn_diagonal_in_kfac_basis(kind, lik):
     model, ctx, params, x, y = _setup(kind, lik)

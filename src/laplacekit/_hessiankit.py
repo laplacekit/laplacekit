@@ -286,8 +286,9 @@ def kfac_factors(
     mc_samples: int,
     generator: torch.Generator | None,
     targets: Tensor | None,
+    grouping: Literal["columns", "full"] = "columns",
 ) -> hk.OutputFactors:
-    r"""The output factors of a `Categorical`, `Bernoulli` or `Gaussian`, a column each.
+    r"""The output factors of a `Categorical`, `Bernoulli` or `Gaussian`.
 
     For a Gaussian, the factors carry $\sigma$: a fixed one, per output or a scalar, or
     1 for the unit Gaussian of a late fit.
@@ -300,6 +301,10 @@ def kfac_factors(
         generator: The generator of the draws for `"mc"`.
         targets: The targets for `"empirical"`, valid at every position (masked ones
             replaced). Not read otherwise.
+        grouping: For `"exact"` on outputs with several positions: `"columns"` puts column
+            $c$ of every position's square root in one factor, as KFAC's expand form takes
+            them; `"full"` gives each position and column its own factor, exact for any
+            reduction, the diagonal and EKFAC's included, at positions times more factors.
 
     Returns:
         The factors, `[E, *f.shape]`.
@@ -321,7 +326,7 @@ def kfac_factors(
                 generator=generator,
                 mc_samples=mc_samples,
                 class_dim=lik.class_dim,
-                grouping="columns",
+                grouping=grouping,
             )
 
         if isinstance(lik, Bernoulli):
@@ -331,7 +336,7 @@ def kfac_factors(
                 targets=y,
                 generator=generator,
                 mc_samples=mc_samples,
-                grouping="columns",
+                grouping=grouping,
             )
 
         if isinstance(lik, Gaussian):
@@ -344,7 +349,7 @@ def kfac_factors(
                 targets=y,
                 generator=generator,
                 mc_samples=mc_samples,
-                grouping="columns",
+                grouping=grouping,
             )
     except hk.FactorError as e:
         raise StructureError(str(e)) from e

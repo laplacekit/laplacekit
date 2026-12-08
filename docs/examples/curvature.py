@@ -217,11 +217,13 @@ fit("KFAC", hessian_approx=lk.KFAC(), subset=lk.subsets.all)
 # $$
 #
 # For a convolution, the gradient $g_{ic} a_i^\top$ is summed over the positions before it is squared.
+# On a model with a prediction per position, such as a token or a pixel, $c$ runs over the positions and the classes, so the second pass takes one backward pass per position and class.
+# `lk.EKFAC(fisher="mc")` draws a few targets instead.
 # The $s_{jk}$ are the diagonal of $G_l$ in KFAC's basis.
 # Of all the matrices with eigenvectors $Q_B \otimes Q_A$, the one with eigenvalues $s$ is the closest to $G_l$ in Frobenius norm, and $B \otimes A$ is one of those matrices.
 # The result is still a `KronEigenbasis`, so the prior, the log-determinant and the predictive work as they do for KFAC.
 # It has no Kronecker factors, though, so `lk.priors.KronSum` can't use it as the prior of a later fit.
-# `lk.EKFAC` takes the same options as `lk.KFAC`, and both passes use them.
+# `lk.EKFAC` takes the same options as `lk.KFAC`.
 # Both fits are on all layers, so we can compare their $\log Z$.
 
 # %%

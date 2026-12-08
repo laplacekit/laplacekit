@@ -339,11 +339,17 @@ def _d_in(bias: bool, w_shape: tuple[int, ...]) -> int:
 
 
 def _output_factors(
-    method: "KFAC", params: Params, batch: Batch, generator: torch.Generator, ctx: FitContext
+    method: "KFAC",
+    params: Params,
+    batch: Batch,
+    generator: torch.Generator,
+    ctx: FitContext,
+    grouping: Literal["columns", "full"] = "columns",
 ) -> tuple[Factors, tuple[Tensor, tuple[int, ...]] | None]:
     """The output factors of a batch for `method`'s Fisher, and the likelihood's mask.
 
     With `"mc"`, the draws come from a generator seeded by one draw from `generator`.
+    `grouping` groups the exact factors of several output positions (`kfac_factors`).
     """
 
     empirical = method.fisher == "empirical"
@@ -383,7 +389,7 @@ def _output_factors(
     draws = spawn_generator(generator, device=p.device) if method.fisher == "mc" else None
 
     def factors(f: Tensor):
-        return kfac_factors(lik, f, method.fisher, method.mc_samples or 1, draws, targets)
+        return kfac_factors(lik, f, method.fisher, method.mc_samples or 1, draws, targets, grouping)
 
     return factors, mask
 
@@ -818,12 +824,25 @@ class EKFAC:
     D_{n,c} = \sum_t d_{n,t,c} \, x_{n,t}^\top,$$
 
     with $D_{n,c}$ the gradient of example $n$ along output factor $c$, on the weight and
-    bias folded into one matrix, and the rest as in `KFAC`. $S$ is the diagonal of
-    $Q^\top \bar{C} Q$ for the layer's block $\bar{C}$ of the GGN (or of the Fisher that
-    `fisher` picks), so of the matrices with eigenvectors $Q$ it is the closest to
-    $\bar{C}$ in Frobenius norm. KFAC's is one of those matrices. `form` and
-    `input_positions` shape the first pass only: the second sums each example's gradient
-    over its positions before squaring.
+    bias folded into one matrix, and the rest as in `KFAC`. The gradient sums over the
+    example's positions before it is squared, so `form` and `input_positions` shape the
+    first pass only.
+
+    What $S$ is the diagonal of depends on `fisher`:
+
+    - `"exact"`: the GGN, $Q^\top \bar{C} Q$ for the layer's block $\bar{C}$. Of the
+      matrices with eigenvectors $Q$, EKFAC's is then the closest to $\bar{C}$ in Frobenius
+      norm, and KFAC's is one of those matrices. The output factors are the columns of a
+      square root of the output Hessian, one set per output position, so each batch takes
+      positions times classes backward passes in the second pass: a sequence of $T$
+      tokens over $C$ classes takes $T C$. Use `fisher="mc"` for large outputs.
+    - `"mc"`: a Monte Carlo estimate of the same matrix, from `mc_samples` drawn targets
+      per example.
+    - `"empirical"`: the empirical Fisher of whole examples,
+      $\frac{1}{W} \sum_n w_n g_n g_n^\top$ with $g_n$ the gradient of example $n$'s
+      log-likelihood, summed over its positions. On outputs with several positions it
+      is not the matrix `KFAC(fisher="empirical")` factors, which sums the outer products
+      position by position.
 
     EKFAC fits what KFAC fits and refuses what KFAC refuses, in the first pass, before any
     data. With `"mc"`, each pass draws its own targets from the fit's generator, so a fit
@@ -953,7 +972,10 @@ class _Corrected:
         ctx: FitContext,
         /,
     ) -> SumStat:
-        factors, mask = _output_factors(self.kfac, params, batch, generator, ctx)
+        # Each example's gradient is summed over its positions before it is squared, so the
+        # exact factors give each position its own: grouped by column, cross terms between
+        # positions would enter.
+        factors, mask = _output_factors(self.kfac, params, batch, generator, ctx, "full")
 
         # The basis is held fixed: an eigenvector's gradient is unbounded where eigenvalues
         # repeat, as the zero ones of a rank-deficient factor do.
