@@ -113,7 +113,7 @@ Quarto comes from the `quarto-cli` package in the docs group; no system install.
   Dense functions get sent back.
 - Docstrings and comments: short and plain. No marketing words. The one
   exception is the tagline, the author's wording: "modern" there means
-  `torch.func`, Curvlinops and typed immutable pytrees.
+  `torch.func`, hessiankit and typed immutable pytrees.
 - Example pages (`docs/examples/`): tutorial style, in the author's voice (his
   last-layer Laplace notebooks and blog). "We", the idea and its math first (in
   LaTeX), then the code.
