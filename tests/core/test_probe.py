@@ -299,12 +299,16 @@ class _Norms(nn.Module):
 
 
 def test_hooked_types_are_those_hessiankit_has_rules_for() -> None:
-    """A guard: when hessiankit adds a layer rule, the probe must learn to record it."""
+    """A guard: when hessiankit adds a layer rule, the probe must learn to record it.
+
+    `nn.Embedding` is left out: its rule takes token ids, which KFAC, EKFAC and the hooked
+    diagonal's reductions don't, so embeddings stay on the autograd path.
+    """
 
     from laplacekit._hessiankit import hk
     from laplacekit.core.probe import _HOOKED
 
-    assert set(_HOOKED) == set(hk.DEFAULT_RULES)
+    assert set(_HOOKED) == set(hk.DEFAULT_RULES) - {nn.Embedding}
 
 
 def test_hooked_norms_and_conv1d_positions_are_hessiankit_s() -> None:
