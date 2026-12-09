@@ -227,3 +227,17 @@ def test_all_extra_installs_every_first_party_plugin():
     first_party = {current(e["title"]) for e in ENTRIES if e["kind"] == "first-party"}
 
     assert {Requirement(r).name for r in extras["all"]} == plugins == first_party
+
+
+def test_publishing_names_the_hessiankit_range_the_core_requires():
+    """The publishing guide quotes the core's hessiankit requirement; it must match."""
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    required = next(
+        Requirement(d) for d in project["dependencies"] if Requirement(d).name == "hessiankit"
+    )
+    page = (PLUGINS / "publishing.qmd").read_text()
+    quoted = re.findall(r"`hessiankit([<>=!~][^`]*)`", page)
+
+    assert quoted, "publishing.qmd no longer names a hessiankit range"
+    assert {SpecifierSet(q) for q in quoted} == {required.specifier}
